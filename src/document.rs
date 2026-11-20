@@ -107,6 +107,7 @@ const PROMPT_MARKER: u16 = 0xe012;
 const PROMPT_END: u16 = 0xe013;
 const IMAGE_MARKER: u16 = 0xe014;
 const IMAGE_END: u16 = 0xe015;
+const CODE_ACTION_MARKER: u16 = 0xe016;
 #[derive(Clone)]
 pub enum Action {
     ToggleWork(String),
@@ -216,16 +217,16 @@ pub unsafe fn clicked_action(edit: H, link: &LinkNotification) -> Option<(usize,
     };
     Some((index, point))
 }
-// A hidden tag identifies each plain-text work row. Native links would
-// paint an underline even when the caption's RTF turns it off.
+// Hidden tags identify inline controls without Rich Edit's link underline.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct WorkTarget {
+pub struct InlineTarget {
     pub action: usize,
     first: i32,
     last: i32,
+    code: bool,
 }
 
-pub unsafe fn work_action_at(edit: H, point: Option<POINT>) -> Option<WorkTarget> {
+pub unsafe fn inline_action_at(edit: H, point: Option<POINT>) -> Option<InlineTarget> {
     let mut selection = [0i32; 2];
     SendMessageW(edit, WM_USER + 52, 0, selection.as_mut_ptr() as isize); // EM_EXGETSEL
     if selection[0] != selection[1] {
@@ -238,26 +239,59 @@ pub unsafe fn work_action_at(edit: H, point: Option<POINT>) -> Option<WorkTarget
     let line = SendMessageW(edit, WM_USER + 54, 0, character); // EM_EXLINEFROMCHAR
     let first = SendMessageW(edit, EM_LINEINDEX, line as usize, 0);
     let count = SendMessageW(edit, EM_LINELENGTH, first as usize, 0);
-    if first < 0 || !(3..=90).contains(&count) {
+    if first < 0 || !(3..=160).contains(&count) {
         return None;
     }
-    let mut buffer = [0u16; 91];
+    let mut buffer = [0u16; 161];
     let range = TextRange {
         first: first as i32,
         last: (first + count) as i32,
         buffer: buffer.as_mut_ptr(),
     };
     let length = SendMessageW(edit, WM_USER + 75, 0, &range as *const TextRange as isize);
-    if length < 3 || buffer[0] != WORK_MARKER {
-        return None;
+    let units = buffer.get(..usize::try_from(length).ok()?)?;
+    for (start, &marker) in units.iter().enumerate() {
+        let code = marker == CODE_ACTION_MARKER;
+        if !code && !(start == 0 && marker == WORK_MARKER) {
+            continue;
+        }
+        let tail = &units[start + 1..];
+        let Some(end) = tail.iter().position(|&ch| ch == WORK_END) else {
+            continue;
+        };
+        let mut label = &tail[end + 1..];
+        if code {
+            label = label.split(|&ch| ch == CODE_ACTION_MARKER).next()?;
+            while matches!(label.last(), Some(32 | 160)) {
+                label = &label[..label.len() - 1];
+            }
+        }
+        let visible_first = first + (start + end + 2) as isize;
+        let visible_last = visible_first + label.len() as isize;
+        if let Some(target) = inline_target(
+            edit,
+            point,
+            character,
+            visible_first,
+            visible_last,
+            &tail[..end],
+            code,
+        ) {
+            return Some(target);
+        }
     }
-    let marker_end = buffer
-        .get(..length as usize)?
-        .iter()
-        .position(|ch| *ch == WORK_END)
-        .filter(|end| *end >= 2)?;
-    let visible_first = first + marker_end as isize + 1;
-    let visible_last = first + length;
+    None
+}
+
+unsafe fn inline_target(
+    edit: H,
+    point: Option<POINT>,
+    character: isize,
+    visible_first: isize,
+    visible_last: isize,
+    digits: &[u16],
+    code: bool,
+) -> Option<InlineTarget> {
     if let Some(point) = point {
         let mut left: POINT = zeroed();
         let mut right: POINT = zeroed();
@@ -280,18 +314,22 @@ pub unsafe fn work_action_at(edit: H, point: Option<POINT>) -> Option<WorkTarget
         return None;
     }
     let mut id = 0usize;
-    for &digit in &buffer[1..marker_end] {
+    if digits.is_empty() {
+        return None;
+    }
+    for &digit in digits {
         let digit = digit.checked_sub(b'0' as u16).filter(|digit| *digit <= 9)?;
         id = id.checked_mul(10)?.checked_add(digit as usize)?;
     }
-    Some(WorkTarget {
+    Some(InlineTarget {
         action: id,
         first: visible_first as i32,
         last: visible_last as i32,
+        code,
     })
 }
 
-pub unsafe fn color_work(edit: H, work: WorkTarget, hover: bool) -> bool {
+pub unsafe fn color_inline_action(edit: H, work: InlineTarget, hover: bool) -> bool {
     use windows::{
         core::{IUnknown, Interface},
         Win32::UI::Controls::RichEdit::{ITextDocument, EM_GETOLEINTERFACE},
@@ -308,6 +346,8 @@ pub unsafe fn color_work(edit: H, work: WorkTarget, hover: bool) -> bool {
         .and_then(|range| range.GetFont());
     let color = if hover {
         theme::color(223 | (242 << 8) | (248 << 16))
+    } else if work.code {
+        theme::color(167 | (195 << 8) | (212 << 16))
     } else {
         work_color()
     };
@@ -329,8 +369,6 @@ fn start_link(out: &mut String, actions: &mut Vec<Action>, action: Action) {
     let index = actions.len();
     let style = match &action {
         Action::OpenLink(_) | Action::OpenPath(_) | Action::OpenQuestion(_) => r"\cf11\ul ",
-        Action::CopyCode(_) => r"\cf1\highlight15\ulnone\b ",
-        Action::SaveCode { .. } => r"\cf1\highlight16\ulnone\b ",
         _ => "",
     };
     actions.push(action);
@@ -439,16 +477,14 @@ fn header() -> String {
         (divider >> 8) & 255,
         (divider >> 16) & 255
     );
-    for strength in [5, 22, 13] {
-        let color = appearance::highlight_color(appearance::COMPOSER, strength);
-        let _ = write!(
-            out,
-            r"\red{}\green{}\blue{};",
-            color & 255,
-            (color >> 8) & 255,
-            (color >> 16) & 255,
-        );
-    }
+    let color = appearance::highlight_color(appearance::COMPOSER, 5);
+    let _ = write!(
+        out,
+        r"\red{}\green{}\blue{};",
+        color & 255,
+        (color >> 8) & 255,
+        (color >> 16) & 255,
+    );
     out.push('}');
     out
 }
@@ -1025,17 +1061,12 @@ fn code_panel(
     );
     rich_text(out, &language.chars().take(28).collect::<String>());
     out.push_str(r"\b0\tab ");
-    link(
+    code_action(out, actions, "Copy", Action::CopyCode(code.to_owned()));
+    out.push_str(r"\~\~\~\~ ");
+    code_action(
         out,
         actions,
-        "\u{a0}\u{a0}⧉ Copy\u{a0}\u{a0}",
-        Action::CopyCode(code.to_owned()),
-    );
-    out.push_str(r"\~\~\~ ");
-    link(
-        out,
-        actions,
-        "\u{a0}\u{a0}↓ Save\u{a0}\u{a0}",
+        "Save",
         Action::SaveCode {
             code: code.to_owned(),
             language: language.to_owned(),
@@ -1052,6 +1083,16 @@ fn code_panel(
         linked_text(out, row, actions, files);
     }
     out.push_str(r"\cell\row\pard ");
+}
+
+fn code_action(out: &mut String, actions: &mut Vec<Action>, caption: &str, action: Action) {
+    let index = actions.len();
+    actions.push(action);
+    let _ = write!(
+        out,
+        r"{{\v\u{CODE_ACTION_MARKER}?{index}\u{WORK_END}?}}\cf6\ulnone "
+    );
+    rich_text(out, caption);
 }
 
 fn assistant_prose(

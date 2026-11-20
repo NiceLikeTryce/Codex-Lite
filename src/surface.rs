@@ -35,7 +35,7 @@ pub struct ScrollMotion {
 thread_local! {
     static PROMPT_IMAGES: RefCell<Option<PromptImages>> = const { RefCell::new(None) };
     static MOTION: Cell<Option<ScrollMotion>> = const { Cell::new(None) };
-    static WORK_HOVER: Cell<Option<(H, document::WorkTarget)>> = const { Cell::new(None) };
+    static INLINE_HOVER: Cell<Option<(H, document::InlineTarget)>> = const { Cell::new(None) };
     static APPLYING_FRAME: Cell<bool> = const { Cell::new(false) };
     static PROMPT_ROWS: RefCell<Option<PromptRows>> = const { RefCell::new(None) };
     static PROMPT_HOVER: Cell<Option<(H, i32, i32)>> = const { Cell::new(None) };
@@ -924,17 +924,17 @@ unsafe extern "system" fn surface_proc(h: H, m: u32, w: usize, l: isize) -> isiz
         _ => DefWindowProcW(h, m, w, l),
     }
 }
-unsafe fn work_hover(edit: H, overlay: H, next: Option<document::WorkTarget>) {
+unsafe fn inline_hover(edit: H, overlay: H, next: Option<document::InlineTarget>) {
     let next = next.map(|target| (edit, target));
-    let previous = WORK_HOVER.replace(next);
+    let previous = INLINE_HOVER.replace(next);
     if previous == next {
         return;
     }
     if let Some((window, target)) = previous {
-        document::color_work(window, target, false);
+        document::color_inline_action(window, target, false);
     }
     if let Some((_, target)) = next {
-        document::color_work(edit, target, true);
+        document::color_inline_action(edit, target, true);
         if previous.is_none() {
             let mut track = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -970,7 +970,7 @@ unsafe extern "system" fn edit_proc(
         return overlay;
     }
     if m == document::EM_SETTEXTEX || m == WM_NCDESTROY {
-        WORK_HOVER.with(|hover| {
+        INLINE_HOVER.with(|hover| {
             if hover.get().is_some_and(|(window, _)| window == h) {
                 hover.set(None);
             }
@@ -1099,9 +1099,9 @@ unsafe extern "system" fn edit_proc(
         }
     }
     if matches!(m, WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_VSCROLL | WM_KILLFOCUS)
-        && WORK_HOVER.get().is_some()
+        && INLINE_HOVER.get().is_some()
     {
-        work_hover(h, overlay, None);
+        inline_hover(h, overlay, None);
     }
     if m == WM_TIMER && w == SCROLL_TIMER {
         animate_scroll(h);
@@ -1143,8 +1143,8 @@ unsafe extern "system" fn edit_proc(
         return 0;
     }
     if m == WM_KEYDOWN && w == VK_RETURN as usize && l & (1 << 30) == 0 {
-        if let Some(action) = document::work_action_at(h, None) {
-            PostMessageW(GetParent(h), TOGGLE_WORK_AT, action.action, h);
+        if let Some(action) = document::inline_action_at(h, None) {
+            PostMessageW(GetParent(h), INLINE_ACTION_AT, action.action, h);
             return 0;
         }
     }
@@ -1154,16 +1154,16 @@ unsafe extern "system" fn edit_proc(
             x: l as i16 as i32,
             y: (l >> 16) as i16 as i32,
         };
-        let work = document::work_action_at(h, Some(point));
+        let work = document::inline_action_at(h, Some(point));
         if m == WM_LBUTTONUP {
             if let Some(target) = work {
-                PostMessageW(GetParent(h), TOGGLE_WORK_AT, target.action, h);
+                PostMessageW(GetParent(h), INLINE_ACTION_AT, target.action, h);
             }
         } else {
             if rounds_prompts(h) {
                 prompt_hover(h, overlay, Some(point));
             }
-            work_hover(h, overlay, work);
+            inline_hover(h, overlay, work);
             if work.is_some() || copy_button(h, point).is_some_and(|button| inside(button, point)) {
                 SetCursor(LoadCursorW(0, IDC_HAND));
             } else if blank_margin(h, point) {

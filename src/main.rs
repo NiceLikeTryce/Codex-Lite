@@ -83,7 +83,7 @@ const SIDEBAR_MOTION_TIMER: usize = 0x5349;
 const SIDEBAR_MOTION_MS: u64 = 190;
 const OUTPUT_SCROLLED: u32 = WM_APP + 79;
 const TRANSCRIPT_ACTION: u32 = WM_APP + 80;
-const TOGGLE_WORK_AT: u32 = WM_APP + 81;
+const INLINE_ACTION_AT: u32 = WM_APP + 81;
 const COPY_PROMPT_AT: u32 = WM_APP + 92;
 const CHIP_BASE: usize = 200;
 const CHIP_LIMIT: usize = 4;
@@ -3482,13 +3482,16 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
             });
             0
         }
-        TOGGLE_WORK_AT => {
+        INLINE_ACTION_AT => {
             APP.with(|state| {
                 if let Ok(mut state) = state.try_borrow_mut() {
                     if let Some(app) = state.as_mut() {
                         if app.output == b {
-                            if let Some(action @ document::Action::ToggleWork(_)) =
-                                app.transcript_actions.get(a).cloned()
+                            if let Some(
+                                action @ (document::Action::ToggleWork(_)
+                                | document::Action::CopyCode(_)
+                                | document::Action::SaveCode { .. }),
+                            ) = app.transcript_actions.get(a).cloned()
                             {
                                 app.use_document_action(action);
                             }
@@ -5298,7 +5301,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             let middle = (query.found[0] + query.found[1]) / 2;
             SendMessageW(app.output, EM_SETSEL, middle as usize, middle as isize);
             assert_eq!(
-                document::work_action_at(app.output, None).map(|work| work.action),
+                document::inline_action_at(app.output, None).map(|work| work.action),
                 Some(0)
             );
             let mut caption_point: POINT = zeroed();
@@ -5310,7 +5313,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             );
             caption_point.y += 3;
             assert_eq!(
-                document::work_action_at(app.output, Some(caption_point)).map(|work| work.action),
+                document::inline_action_at(app.output, Some(caption_point)).map(|work| work.action),
                 Some(0)
             );
             let click = ((caption_point.y as u16 as isize) << 16) | caption_point.x as u16 as isize;
@@ -5333,13 +5336,19 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             SendMessageW(app.output, WM_LBUTTONUP, 0, click);
             let mut received: MSG = zeroed();
             assert_ne!(
-                PeekMessageW(&mut received, w, TOGGLE_WORK_AT, TOGGLE_WORK_AT, PM_REMOVE),
+                PeekMessageW(
+                    &mut received,
+                    w,
+                    INLINE_ACTION_AT,
+                    INLINE_ACTION_AT,
+                    PM_REMOVE
+                ),
                 0
             );
             assert_eq!((received.wParam, received.lParam), (0, app.output));
             caption_point.x += 300;
             assert_eq!(
-                document::work_action_at(app.output, Some(caption_point)).map(|work| work.action),
+                document::inline_action_at(app.output, Some(caption_point)).map(|work| work.action),
                 None
             );
             SendMessageW(app.output, EM_SETSEL, 0, 0);
@@ -5426,12 +5435,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 ),
                 0
             );
-            for (caption, action, mouse_down, mouse_up, button) in [
-                ("Copy", 1, WM_LBUTTONDOWN, WM_LBUTTONUP, 1),
-                ("Save", 2, WM_LBUTTONDOWN, WM_LBUTTONUP, 1),
-                ("the guide", 3, WM_RBUTTONDOWN, WM_RBUTTONUP, 2),
-                ("the manifest", 4, WM_RBUTTONDOWN, WM_RBUTTONUP, 2),
-            ] {
+            for (caption, action) in [("the guide", 3), ("the manifest", 4)] {
                 let caption = wide(caption);
                 let mut link_query = FindText {
                     start: 0,
@@ -5456,9 +5460,27 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                     center as isize,
                 );
                 let coords = (point.x + 1) as isize | (((point.y + 4) as isize) << 16);
-                SendMessageW(app.output, mouse_down, button, coords);
-                SendMessageW(app.output, mouse_up, 0, coords);
+                SendMessageW(app.output, WM_RBUTTONDOWN, 2, coords);
+                SendMessageW(app.output, WM_RBUTTONUP, 0, coords);
                 assert_eq!(context_action.take(), Some(action));
+            }
+            for (caption, action) in [("Copy", 1), ("Save", 2)] {
+                let point = transcript_position(app.output, caption);
+                let coords = (point.x + 4) as isize | (((point.y + 4) as isize) << 16);
+                SendMessageW(app.output, WM_LBUTTONDOWN, 1, coords);
+                SendMessageW(app.output, WM_LBUTTONUP, 0, coords);
+                let mut received: MSG = zeroed();
+                assert_ne!(
+                    PeekMessageW(
+                        &mut received,
+                        w,
+                        INLINE_ACTION_AT,
+                        INLINE_ACTION_AT,
+                        PM_REMOVE
+                    ),
+                    0
+                );
+                assert_eq!((received.wParam, received.lParam), (action, app.output));
             }
             windows_sys::Win32::UI::Shell::RemoveWindowSubclass(w, Some(capture_context_link), 81);
             let mut bounds: RECT = zeroed();
