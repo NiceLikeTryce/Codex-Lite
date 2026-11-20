@@ -5403,13 +5403,26 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 document::transcript(app.output, &app.history, Path::new(&app.workspace));
             assert!(rendered.rtf.contains(r"\fldrslt \cf11\ul the guide"));
             let code_label = transcript_position(app.output, "rust");
-            let copy_button = transcript_position(app.output, "Copy");
-            let save_button = transcript_position(app.output, "Save");
+            assert!(!collapsed.contains("Copy") && !collapsed.contains("Save"));
+            let heading_line = SendMessageW(
+                app.output,
+                WM_USER + 54,
+                0,
+                transcript_index(app.output, "rust"),
+            );
+            let buttons: Vec<_> = document::inline_targets_on_line(app.output, heading_line)
+                .into_iter()
+                .filter(|target| target.is_code())
+                .map(|target| (target.action, target.bounds(app.output)))
+                .collect();
+            assert_eq!(buttons.len(), 2);
+            let copy_button = buttons[0].1;
+            let save_button = buttons[1].1;
             let code_line = transcript_position(app.output, "let value");
             let after_panel = transcript_position(app.output, "the guide");
-            assert!(code_label.x < copy_button.x && copy_button.x < save_button.x);
-            assert_eq!(copy_button.y, save_button.y);
-            assert!(copy_button.y < code_line.y && code_line.y < after_panel.y);
+            assert!(code_label.x < copy_button.left && copy_button.right <= save_button.left);
+            assert_eq!(copy_button.top, save_button.top);
+            assert!(copy_button.bottom < code_line.y && code_line.y < after_panel.y);
             unsafe extern "system" fn capture_context_link(
                 window: H,
                 message: u32,
@@ -5470,9 +5483,9 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 SendMessageW(app.output, WM_RBUTTONUP, 0, coords);
                 assert_eq!(context_action.take(), Some(action));
             }
-            for (caption, action) in [("Copy", 1), ("Save", 2)] {
-                let point = transcript_position(app.output, caption);
-                let coords = (point.x - 3) as isize | (((point.y + 4) as isize) << 16);
+            for &(action, button) in &buttons {
+                let coords = (button.left + 12) as isize
+                    | ((((button.top + button.bottom) / 2) as isize) << 16);
                 SendMessageW(app.output, WM_LBUTTONDOWN, 1, coords);
                 SendMessageW(app.output, WM_LBUTTONUP, 0, coords);
                 let mut received: MSG = zeroed();
@@ -5485,7 +5498,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                         PM_REMOVE
                     ),
                     0,
-                    "{caption} did not activate"
+                    "Toolbar action {action} did not activate"
                 );
                 assert_eq!((received.wParam, received.lParam), (action, app.output));
             }
@@ -5503,9 +5516,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 PRF_CLIENT as isize,
             );
             let fill = appearance::highlight_color(appearance::COMPOSER, 10);
-            for point in [copy_button, save_button] {
-                let target = document::inline_action_at(app.output, Some(point)).unwrap();
-                let button = target.bounds(app.output);
+            for (_, button) in buttons {
                 let middle = (button.left + button.right) / 2;
                 assert_eq!(GetPixel(memory, middle, button.top + 2), fill);
             }

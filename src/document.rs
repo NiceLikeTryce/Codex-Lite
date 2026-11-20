@@ -107,7 +107,9 @@ const PROMPT_MARKER: u16 = 0xe012;
 const PROMPT_END: u16 = 0xe013;
 const IMAGE_MARKER: u16 = 0xe014;
 const IMAGE_END: u16 = 0xe015;
-const CODE_ACTION_MARKER: u16 = 0xe016;
+const CODE_COPY_MARKER: u16 = 0xe016;
+const CODE_SAVE_MARKER: u16 = 0xe017;
+const CODE_ACTION_SPACES: usize = 5;
 #[derive(Clone)]
 pub enum Action {
     ToggleWork(String),
@@ -271,7 +273,7 @@ pub unsafe fn inline_targets_on_line(edit: H, line: isize) -> Vec<InlineTarget> 
         return targets;
     };
     for (start, &marker) in units.iter().enumerate() {
-        let code = marker == CODE_ACTION_MARKER;
+        let code = matches!(marker, CODE_COPY_MARKER | CODE_SAVE_MARKER);
         if !code && !(start == 0 && marker == WORK_MARKER) {
             continue;
         }
@@ -281,8 +283,10 @@ pub unsafe fn inline_targets_on_line(edit: H, line: isize) -> Vec<InlineTarget> 
         };
         let mut label = &tail[end + 1..];
         if code {
-            label = label.get(..4).unwrap_or_default();
-            if label != [67, 111, 112, 121] && label != [83, 97, 118, 101] {
+            label = label.get(..CODE_ACTION_SPACES).unwrap_or_default();
+            if label.len() != CODE_ACTION_SPACES
+                || !label.iter().all(|unit| matches!(unit, 32 | 160))
+            {
                 continue;
             }
         }
@@ -294,7 +298,7 @@ pub unsafe fn inline_targets_on_line(edit: H, line: isize) -> Vec<InlineTarget> 
                 first: visible_first as i32,
                 last: visible_last as i32,
                 code,
-                copy: code && label[0] == b'C' as u16,
+                copy: marker == CODE_COPY_MARKER,
             });
         }
     }
@@ -1076,12 +1080,17 @@ fn code_panel(
     );
     rich_text(out, &language.chars().take(28).collect::<String>());
     out.push_str(r"\f0\b0\tab ");
-    code_action(out, actions, "Copy", Action::CopyCode(code.to_owned()));
+    code_action(
+        out,
+        actions,
+        CODE_COPY_MARKER,
+        Action::CopyCode(code.to_owned()),
+    );
     out.push_str(r"\f3\~\~\~\~\~\~\~\~\~\~\f0 ");
     code_action(
         out,
         actions,
-        "Save",
+        CODE_SAVE_MARKER,
         Action::SaveCode {
             code: code.to_owned(),
             language: language.to_owned(),
@@ -1100,14 +1109,15 @@ fn code_panel(
     out.push_str(r"\cell\row\pard ");
 }
 
-fn code_action(out: &mut String, actions: &mut Vec<Action>, caption: &str, action: Action) {
+fn code_action(out: &mut String, actions: &mut Vec<Action>, marker: u16, action: Action) {
     let index = actions.len();
     actions.push(action);
-    let _ = write!(
-        out,
-        r"{{\v\u{CODE_ACTION_MARKER}?{index}\u{WORK_END}?}}\cf14\ulnone "
-    );
-    rich_text(out, caption);
+    let _ = write!(out, r"{{\v\u{marker}?{index}\u{WORK_END}?}}\f3 ");
+    // Reserve layout space without putting a second caption into Rich Edit.
+    for _ in 0..CODE_ACTION_SPACES {
+        out.push_str(r"\~");
+    }
+    out.push_str(r"\f0 ");
 }
 
 fn assistant_prose(
