@@ -1241,6 +1241,26 @@ unsafe fn round_fill(dc: HDC, bounds: RECT, color: u32) {
     SelectObject(dc, brush);
 }
 
+pub(super) unsafe fn draw_code_button(dc: HDC, mut bounds: RECT, copy: bool, hovered: bool) {
+    let tint = match (copy, hovered) {
+        (true, true) => 24,
+        (true, false) => 15,
+        (false, true) => 17,
+        (false, false) => 9,
+    };
+    round_fill(dc, bounds, highlight_color(COMPOSER, tint));
+    let caption = wide(if copy { "Copy" } else { "Save" });
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, theme::color(if copy || hovered { INK } else { MUTED }));
+    DrawTextW(
+        dc,
+        caption.as_ptr(),
+        -1,
+        &mut bounds,
+        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+    );
+}
+
 pub unsafe fn draw_settings_result(item: &DRAWITEMSTRUCT) {
     let rect = item.rcItem;
     let canvas = COMPOSER;

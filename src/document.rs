@@ -224,6 +224,7 @@ pub struct InlineTarget {
     first: i32,
     last: i32,
     code: bool,
+    pub copy: bool,
 }
 
 pub unsafe fn inline_action_at(edit: H, point: Option<POINT>) -> Option<InlineTarget> {
@@ -237,10 +238,27 @@ pub unsafe fn inline_action_at(edit: H, point: Option<POINT>) -> Option<InlineTa
         None => selection[0] as isize,
     };
     let line = SendMessageW(edit, WM_USER + 54, 0, character); // EM_EXLINEFROMCHAR
+    inline_targets_on_line(edit, line)
+        .into_iter()
+        .find(|target| {
+            if let Some(point) = point {
+                let bounds = target.bounds(edit);
+                point.x >= bounds.left
+                    && point.x < bounds.right
+                    && point.y >= bounds.top
+                    && point.y < bounds.bottom
+            } else {
+                (target.first as isize..target.last as isize).contains(&character)
+            }
+        })
+}
+
+pub unsafe fn inline_targets_on_line(edit: H, line: isize) -> Vec<InlineTarget> {
+    let mut targets = Vec::new();
     let first = SendMessageW(edit, EM_LINEINDEX, line as usize, 0);
     let count = SendMessageW(edit, EM_LINELENGTH, first as usize, 0);
     if first < 0 || !(3..=160).contains(&count) {
-        return None;
+        return targets;
     }
     let mut buffer = [0u16; 161];
     let range = TextRange {
@@ -249,7 +267,9 @@ pub unsafe fn inline_action_at(edit: H, point: Option<POINT>) -> Option<InlineTa
         buffer: buffer.as_mut_ptr(),
     };
     let length = SendMessageW(edit, WM_USER + 75, 0, &range as *const TextRange as isize);
-    let units = buffer.get(..usize::try_from(length).ok()?)?;
+    let Some(units) = buffer.get(..length as usize) else {
+        return targets;
+    };
     for (start, &marker) in units.iter().enumerate() {
         let code = marker == CODE_ACTION_MARKER;
         if !code && !(start == 0 && marker == WORK_MARKER) {
@@ -261,75 +281,63 @@ pub unsafe fn inline_action_at(edit: H, point: Option<POINT>) -> Option<InlineTa
         };
         let mut label = &tail[end + 1..];
         if code {
-            label = label.split(|&ch| ch == CODE_ACTION_MARKER).next()?;
-            while matches!(label.last(), Some(32 | 160)) {
-                label = &label[..label.len() - 1];
+            label = label.get(..4).unwrap_or_default();
+            if label != [67, 111, 112, 121] && label != [83, 97, 118, 101] {
+                continue;
             }
         }
         let visible_first = first + (start + end + 2) as isize;
         let visible_last = visible_first + label.len() as isize;
-        if let Some(target) = inline_target(
-            edit,
-            point,
-            character,
-            visible_first,
-            visible_last,
-            &tail[..end],
-            code,
-        ) {
-            return Some(target);
+        if let Ok(action) = String::from_utf16_lossy(&tail[..end]).parse() {
+            targets.push(InlineTarget {
+                action,
+                first: visible_first as i32,
+                last: visible_last as i32,
+                code,
+                copy: code && label[0] == b'C' as u16,
+            });
         }
     }
-    None
+    targets
 }
 
-unsafe fn inline_target(
-    edit: H,
-    point: Option<POINT>,
-    character: isize,
-    visible_first: isize,
-    visible_last: isize,
-    digits: &[u16],
-    code: bool,
-) -> Option<InlineTarget> {
-    if let Some(point) = point {
+impl InlineTarget {
+    pub fn is_code(self) -> bool {
+        self.code
+    }
+
+    pub unsafe fn bounds(self, edit: H) -> RECT {
         let mut left: POINT = zeroed();
         let mut right: POINT = zeroed();
         SendMessageW(
             edit,
             EM_POSFROMCHAR,
             &mut left as *mut POINT as usize,
-            visible_first,
+            self.first as isize,
         );
         SendMessageW(
             edit,
             EM_POSFROMCHAR,
             &mut right as *mut POINT as usize,
-            visible_last,
+            self.last as isize,
         );
-        if point.x < left.x || point.x >= right.x || point.y < left.y {
-            return None;
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(edit).max(96) as i32;
+        let pad = if self.code { 8 * dpi / 96 } else { 0 };
+        let top = if self.code { 3 * dpi / 96 } else { 0 };
+        let height = (theme::font_sizes().0 as i32 + if self.code { 7 } else { 6 }) * dpi / 96;
+        RECT {
+            left: left.x - pad,
+            top: left.y - top,
+            right: right.x + pad,
+            bottom: left.y - top + height,
         }
-    } else if character < visible_first || character >= visible_last {
-        return None;
     }
-    let mut id = 0usize;
-    if digits.is_empty() {
-        return None;
-    }
-    for &digit in digits {
-        let digit = digit.checked_sub(b'0' as u16).filter(|digit| *digit <= 9)?;
-        id = id.checked_mul(10)?.checked_add(digit as usize)?;
-    }
-    Some(InlineTarget {
-        action: id,
-        first: visible_first as i32,
-        last: visible_last as i32,
-        code,
-    })
 }
 
 pub unsafe fn color_inline_action(edit: H, work: InlineTarget, hover: bool) -> bool {
+    if work.is_code() {
+        return true;
+    }
     use windows::{
         core::{IUnknown, Interface},
         Win32::UI::Controls::RichEdit::{ITextDocument, EM_GETOLEINTERFACE},
@@ -346,8 +354,6 @@ pub unsafe fn color_inline_action(edit: H, work: InlineTarget, hover: bool) -> b
         .and_then(|range| range.GetFont());
     let color = if hover {
         theme::color(223 | (242 << 8) | (248 << 16))
-    } else if work.code {
-        theme::color(167 | (195 << 8) | (212 << 16))
     } else {
         work_color()
     };
@@ -1062,7 +1068,7 @@ fn code_panel(
     rich_text(out, &language.chars().take(28).collect::<String>());
     out.push_str(r"\b0\tab ");
     code_action(out, actions, "Copy", Action::CopyCode(code.to_owned()));
-    out.push_str(r"\~\~\~\~ ");
+    out.push_str(r"\~\~\~\~\~\~\~ ");
     code_action(
         out,
         actions,

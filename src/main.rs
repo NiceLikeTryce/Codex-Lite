@@ -2489,6 +2489,12 @@ impl App {
                     self.output,
                     !self.diff_mode && self.history.messages.iter().any(|(_, who, _)| who == "You"),
                 );
+                surface::code_buttons(
+                    self.output,
+                    self.transcript_actions
+                        .iter()
+                        .any(|action| matches!(action, document::Action::SaveCode { .. })),
+                );
                 document::display(self.output, rtf);
                 surface::set_prompt_images(self.output, pictures, image_only_prompts);
                 let restored_bookmark = !self.loading
@@ -5466,7 +5472,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             }
             for (caption, action) in [("Copy", 1), ("Save", 2)] {
                 let point = transcript_position(app.output, caption);
-                let coords = (point.x + 4) as isize | (((point.y + 4) as isize) << 16);
+                let coords = (point.x - 3) as isize | (((point.y + 4) as isize) << 16);
                 SendMessageW(app.output, WM_LBUTTONDOWN, 1, coords);
                 SendMessageW(app.output, WM_LBUTTONUP, 0, coords);
                 let mut received: MSG = zeroed();
@@ -5478,7 +5484,8 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                         INLINE_ACTION_AT,
                         PM_REMOVE
                     ),
-                    0
+                    0,
+                    "{caption} did not activate"
                 );
                 assert_eq!((received.wParam, received.lParam), (action, app.output));
             }
@@ -5495,6 +5502,14 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 memory as usize,
                 PRF_CLIENT as isize,
             );
+            for (point, strength) in [(copy_button, 15), (save_button, 9)] {
+                let target = document::inline_action_at(app.output, Some(point)).unwrap();
+                let button = target.bounds(app.output);
+                let fill = appearance::highlight_color(appearance::COMPOSER, strength);
+                let middle = (button.left + button.right) / 2;
+                assert_eq!(GetPixel(memory, middle, button.top + 2), fill);
+                assert_ne!(GetPixel(memory, button.left, button.top), fill);
+            }
             // Native link decoration can draw an underline even when the
             // character format says it is off. Check the painted pixels too.
             let mut caption_left: POINT = zeroed();

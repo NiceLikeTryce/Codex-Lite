@@ -652,6 +652,68 @@ impl ReadingPosition {
     }
 }
 const ROUND_PROMPTS: &str = "CodexLiteRoundPrompts";
+const CODE_BUTTONS: &str = "CodexLiteCodeButtons";
+
+pub unsafe fn code_buttons(edit: H, enabled: bool) {
+    let key = wide(CODE_BUTTONS);
+    if enabled {
+        SetPropW(edit, key.as_ptr(), 1);
+    } else {
+        RemovePropW(edit, key.as_ptr());
+    }
+}
+
+unsafe fn has_code_buttons(edit: H) -> bool {
+    GetPropW(edit, wide(CODE_BUTTONS).as_ptr()) != 0
+}
+
+unsafe fn paint_code_buttons(edit: H, dc: HDC, client: RECT) {
+    if !has_code_buttons(edit) {
+        return;
+    }
+    let clip = SaveDC(dc);
+    IntersectClipRect(dc, client.left, client.top, client.right, client.bottom);
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(edit).max(96) as i32;
+    let size = (theme::font_sizes().0 as i32 - 2).max(10) * dpi / 96;
+    let font = app_font(theme::general(|s| s.content_face.name()), size, 500);
+    if font != 0 {
+        SelectObject(dc, font);
+    }
+    let first = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+    let bottom = POINT {
+        x: client.left,
+        y: client.bottom.saturating_sub(1),
+    };
+    let last_character = SendMessageW(edit, EM_CHARFROMPOS, 0, &bottom as *const POINT as isize);
+    let last = SendMessageW(edit, WM_USER + 54, 0, last_character);
+    let end = (first.max(last) + 2).min(SendMessageW(edit, EM_GETLINECOUNT, 0, 0));
+    for line in first.max(0)..end {
+        if line_top(edit, line).is_none_or(|top| top > client.bottom + 4) {
+            break;
+        }
+        for target in document::inline_targets_on_line(edit, line)
+            .into_iter()
+            .filter(|target| target.is_code())
+        {
+            let bounds = target.bounds(edit);
+            if bounds.bottom > client.top
+                && bounds.top < client.bottom
+                && bounds.right > bounds.left
+            {
+                appearance::draw_code_button(
+                    dc,
+                    bounds,
+                    target.copy,
+                    INLINE_HOVER.get() == Some((edit, target)),
+                );
+            }
+        }
+    }
+    RestoreDC(dc, clip);
+    if font != 0 {
+        DeleteObject(font);
+    }
+}
 
 pub unsafe fn prompt_rounding(edit: H, enabled: bool) {
     let key = wide(ROUND_PROMPTS);
@@ -805,6 +867,7 @@ unsafe fn composite(edit: H, target: H, dc: HDC) {
     let wallpaper = theme::has_background();
     if !rounded && !wallpaper {
         SendMessageW(edit, PRINT_TEXT, dc as usize, 0);
+        paint_code_buttons(edit, dc, r);
         return;
     }
     let foreground_dc = CreateCompatibleDC(dc);
@@ -892,6 +955,7 @@ unsafe fn composite(edit: H, target: H, dc: HDC) {
             DeleteDC(layer);
         }
     }
+    paint_code_buttons(edit, dc, r);
     if rounded {
         draw_prompt_images(edit, dc, r);
         if let Some((_, x, y)) = PROMPT_HOVER.get().filter(|(window, ..)| *window == edit) {
@@ -1121,11 +1185,12 @@ unsafe extern "system" fn edit_proc(
     if m == PRINT_TEXT {
         return DefSubclassProc(h, WM_PRINTCLIENT, w, PRF_CLIENT as isize);
     }
-    if m == WM_PRINTCLIENT && (theme::has_background() || rounds_prompts(h)) {
+    if m == WM_PRINTCLIENT && (theme::has_background() || rounds_prompts(h) || has_code_buttons(h))
+    {
         composite(h, h, w as HDC);
         return 0;
     }
-    if m == WM_PAINT && rounds_prompts(h) {
+    if m == WM_PAINT && (rounds_prompts(h) || has_code_buttons(h)) {
         // Keep exposed pixels consistent when a Settings pane or a resize
         // briefly uncovers the Rich Edit behind the transcript overlay.
         let mut paint: PAINTSTRUCT = zeroed();
