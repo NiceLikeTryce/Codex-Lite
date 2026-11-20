@@ -1302,7 +1302,7 @@ unsafe fn draw_code_button(dc: HDC, mut bounds: RECT, copy: bool, dpi: i32) {
     DeleteObject(pen);
     let caption = wide(if copy { "Copy" } else { "Save" });
     bounds.left += scale(21);
-    bounds.right -= scale(7);
+    bounds.right -= scale(5);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, theme::color(INK));
     DrawTextW(

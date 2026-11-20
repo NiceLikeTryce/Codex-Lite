@@ -324,12 +324,20 @@ impl InlineTarget {
         let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(edit).max(96) as i32;
         let leading = if self.code { 22 * dpi / 96 } else { 0 };
         let trailing = if self.code { 9 * dpi / 96 } else { 0 };
+        let label_right = if self.code {
+            // Rich Edit may report the position of the last glyph rather than its end.
+            right
+                .x
+                .max(left.x + (theme::font_sizes().0 as i32 * 3 * dpi / 96))
+        } else {
+            right.x
+        };
         let top = if self.code { 3 * dpi / 96 } else { 0 };
         let height = (theme::font_sizes().0 as i32 + if self.code { 7 } else { 6 }) * dpi / 96;
         RECT {
             left: left.x - leading,
             top: left.y - top,
-            right: right.x + trailing,
+            right: label_right + trailing,
             bottom: left.y - top + height,
         }
     }
@@ -1061,7 +1069,7 @@ fn code_panel(
     files: &FileLinks<'_>,
 ) {
     let caption_size = content_size.saturating_sub(2);
-    let controls = width - 360;
+    let controls = width - 585;
     let _ = write!(
         out,
         r"\trowd\trgaph180\clbrdrl\brdrnil\clbrdrr\brdrnil\clbrdrt\brdrnil\clbrdrb\brdrnil\clcbpat14\cellx{width}\pard\intbl\ql\sb125\sa125\tqr\tx{controls}\f3\fs{caption_size}\cf2\b "
@@ -1069,7 +1077,7 @@ fn code_panel(
     rich_text(out, &language.chars().take(28).collect::<String>());
     out.push_str(r"\f0\b0\tab ");
     code_action(out, actions, "Copy", Action::CopyCode(code.to_owned()));
-    out.push_str(r"\f3\~\~\~\~\~\~\~\~\f0 ");
+    out.push_str(r"\f3\~\~\~\~\~\~\~\~\~\~\f0 ");
     code_action(
         out,
         actions,
@@ -1097,7 +1105,7 @@ fn code_action(out: &mut String, actions: &mut Vec<Action>, caption: &str, actio
     actions.push(action);
     let _ = write!(
         out,
-        r"{{\v\u{CODE_ACTION_MARKER}?{index}\u{WORK_END}?}}\cf6\ulnone "
+        r"{{\v\u{CODE_ACTION_MARKER}?{index}\u{WORK_END}?}}\cf14\ulnone "
     );
     rich_text(out, caption);
 }
