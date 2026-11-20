@@ -53,14 +53,10 @@ const DIFF_MARKERS: i32 = 2258;
 const CONTEXT_USAGE: i32 = 2259;
 const GENERAL_MODEL: i32 = 2250;
 const MODELS: i32 = 2325;
-pub const MODEL_SEARCH: i32 = 2326;
-const MODEL_SEARCH_TOP: i32 = 162;
 pub const MODEL_LIST: i32 = 2327;
 const MODEL_COUNT: i32 = 2328;
-const MODEL_ALL: i32 = 2330;
-const MODEL_SHOWN: i32 = 2331;
-const MODEL_HIDDEN: i32 = 2332;
-const MODEL_FILTER: &str = "CodexLiteModelFilter";
+const MODEL_COUNT_TOP: i32 = 158;
+const MODEL_LIST_TOP: i32 = 187;
 const BACK_TOP: i32 = 108 + SECTIONS.len() as i32 * 31 + 3;
 const MODEL_ACTIVATED: u32 = 0x4000;
 const GENERAL_EFFORT: i32 = 2251;
@@ -316,13 +312,6 @@ unsafe fn refresh_model_choices(h: H, settings: &theme::GeneralSettings) {
     });
 }
 
-unsafe fn model_filter(h: H) -> i32 {
-    match GetPropW(h, wide(MODEL_FILTER).as_ptr()) as i32 {
-        choice @ (MODEL_SHOWN | MODEL_HIDDEN) => choice,
-        _ => MODEL_ALL,
-    }
-}
-
 unsafe extern "system" fn model_list_proc(
     list: H,
     message: u32,
@@ -355,7 +344,6 @@ unsafe extern "system" fn model_list_proc(
 unsafe fn refresh_model_rows(h: H, settings: &theme::GeneralSettings) {
     let list = GetDlgItem(h, MODEL_LIST);
     let visible = GetWindowLongPtrW(list, GWL_STYLE) & WS_VISIBLE as isize != 0;
-    let filter = text(GetDlgItem(h, MODEL_SEARCH)).trim().to_lowercase();
     let before = SendMessageW(list, LB_GETCURSEL, 0, 0);
     let selected = if before >= 0 {
         SendMessageW(list, LB_GETITEMDATA, before as usize, 0)
@@ -366,7 +354,6 @@ unsafe fn refresh_model_rows(h: H, settings: &theme::GeneralSettings) {
         SendMessageW(list, WM_SETREDRAW, 0, 0);
     }
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
-    let mode = model_filter(h);
     let mut shown = 0;
     let mut hidden = 0;
     MODEL_CATALOG.with(|catalog| {
@@ -375,15 +362,6 @@ unsafe fn refresh_model_rows(h: H, settings: &theme::GeneralSettings) {
             let in_picker = settings.visibility.visible(key, &settings.model);
             shown += usize::from(in_picker);
             hidden += usize::from(!in_picker);
-            if mode == MODEL_SHOWN && !in_picker || mode == MODEL_HIDDEN && in_picker {
-                continue;
-            }
-            if !filter.is_empty()
-                && !name.to_lowercase().contains(&filter)
-                && !key.contains(&filter)
-            {
-                continue;
-            }
             let status = if key == &settings.model {
                 "Default for new chats"
             } else if in_picker {
@@ -410,11 +388,7 @@ unsafe fn refresh_model_rows(h: H, settings: &theme::GeneralSettings) {
         &format!("{shown} shown   ·   {hidden} hidden"),
     );
     if SendMessageW(list, LB_GETCOUNT, 0, 0) == 0 {
-        let msg = if shown == 0 && hidden == 0 {
-            "Waiting for the model catalog…"
-        } else {
-            "No models match."
-        };
+        let msg = "Waiting for the model catalog…";
         SendMessageW(list, LB_ADDSTRING, 0, wide(msg).as_ptr() as isize);
         SendMessageW(list, LB_SETITEMDATA, 0, -1);
     }
@@ -1055,28 +1029,13 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             &effort_labels,
         );
         label("Choose which models appear in the composer.", 216, 125, 455);
-        let query = make(
-            "EDIT",
-            "",
-            WS_TABSTOP | ES_MULTILINE as u32,
-            MODEL_SEARCH,
-            216,
-            MODEL_SEARCH_TOP,
-            229,
-            30,
-        );
-        appearance::install_search_style(query);
-        SendMessageW(query, EM_SETLIMITTEXT, 70, 0);
-        button("All", MODEL_ALL, 216, MODEL_SEARCH_TOP + 38, 43);
-        button("Shown", MODEL_SHOWN, 266, MODEL_SEARCH_TOP + 38, 73);
-        button("Hidden", MODEL_HIDDEN, 346, MODEL_SEARCH_TOP + 38, 80);
         make(
             "STATIC",
             "",
             SS_CENTERIMAGE | SS_NOPREFIX,
             MODEL_COUNT,
             216,
-            MODEL_SEARCH_TOP + 77,
+            MODEL_COUNT_TOP,
             229,
             25,
         );
@@ -1088,7 +1047,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
                 | (LBS_NOTIFY | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED) as u32,
             MODEL_LIST,
             216,
-            MODEL_SEARCH_TOP + 108,
+            MODEL_LIST_TOP,
             229,
             143,
         );
@@ -1437,7 +1396,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             id == WORKSPACE_NOTE,
         );
     }
-    if m == WM_CTLCOLOREDIT && matches!(GetDlgCtrlID(l), SEARCH | MODEL_SEARCH) {
+    if m == WM_CTLCOLOREDIT && GetDlgCtrlID(l) == SEARCH {
         return appearance::control_color(w as isize, l);
     }
     if matches!(m, WM_CTLCOLORDLG | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
@@ -1491,10 +1450,6 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             SettingsButton::Navigation {
                 active: GetPropW(h, wide(SECTION_PROPERTY).as_ptr()) == id as isize,
             }
-        } else if matches!(id, MODEL_ALL | MODEL_SHOWN | MODEL_HIDDEN) {
-            SettingsButton::Filter {
-                selected: model_filter(h) == id,
-            }
         } else if matches!(id, DEFAULT_WORKSPACE | DATA_DIRECTORY) {
             SettingsButton::Folder
         } else if !dropdowns(h).is_null() && (*dropdowns(h)).contains_key(&id) {
@@ -1509,7 +1464,6 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         usage_web::close();
         remember_tab(RemovePropW(h, wide(LAST_TAB_PROPERTY).as_ptr()) as i32);
         RemovePropW(h, wide(SHOW_SAVED).as_ptr());
-        RemovePropW(h, wide(MODEL_FILTER).as_ptr());
         let saved = RemovePropW(h, wide(LAST_APPLIED).as_ptr()) as *mut Settings;
         if !saved.is_null() {
             drop(Box::from_raw(saved));
@@ -1577,14 +1531,6 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
     match (w & 65535) as i32 {
         id if SECTIONS.iter().any(|(section_id, _)| *section_id == id) => navigate(h, id),
         SEARCH if (w >> 16) as u32 == EN_CHANGE => search_settings(h),
-        MODEL_SEARCH if (w >> 16) as u32 == EN_CHANGE => refresh_model_rows(h, &(*ptr).general),
-        id @ (MODEL_ALL | MODEL_SHOWN | MODEL_HIDDEN) => {
-            SetPropW(h, wide(MODEL_FILTER).as_ptr(), id as isize);
-            refresh_model_rows(h, &(*ptr).general);
-            for filter in [MODEL_ALL, MODEL_SHOWN, MODEL_HIDDEN] {
-                InvalidateRect(GetDlgItem(h, filter), std::ptr::null(), 0);
-            }
-        }
         MODEL_LIST if (w >> 16) as u32 == MODEL_ACTIVATED => toggle_model(h, &mut *ptr),
         SEARCH_RESULTS if (w >> 16) as u32 == LBN_DBLCLK => open_search_result(h),
         id if (remote::REFRESH..=remote::KEEP_AWAKE).contains(&(id as usize)) => {
@@ -1961,50 +1907,14 @@ pub unsafe fn layout_usage(pane: H) {
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
     };
-    let filters = [(MODEL_ALL, 40), (MODEL_SHOWN, 66), (MODEL_HIDDEN, 72)];
-    let filter_widths = filters.map(|(id, minimum)| {
-        (appearance::text_width(GetDlgItem(pane, id)) + px(20)).max(px(minimum))
-    });
-    let filter_gap = px(7);
-    let filters_width = filter_widths.iter().sum::<i32>() + 2 * filter_gap;
-    let model_width = (width / 2).max(filters_width);
-    let model_right = left + model_width;
-    let stack_filters = model_width - filters_width - px(9) < px(116);
-    let filter_y = px(MODEL_SEARCH_TOP + if stack_filters { 38 } else { 0 });
-    let offset = if stack_filters { px(38) } else { 0 };
-    place(
-        MODEL_SEARCH,
-        left,
-        px(MODEL_SEARCH_TOP),
-        if stack_filters {
-            model_width
-        } else {
-            model_width - filters_width - px(9)
-        },
-        px(30),
-    );
-    let mut filter_x = if stack_filters {
-        left
-    } else {
-        model_right - filters_width
-    };
-    for ((id, _), button_width) in filters.into_iter().zip(filter_widths) {
-        place(id, filter_x, filter_y, button_width, px(32));
-        filter_x += button_width + filter_gap;
-    }
-    place(
-        MODEL_COUNT,
-        left,
-        px(MODEL_SEARCH_TOP + 39) + offset,
-        model_width,
-        px(25),
-    );
+    let model_width = (width / 2).max(px(229)).min(width);
+    place(MODEL_COUNT, left, px(MODEL_COUNT_TOP), model_width, px(25));
     place(
         MODEL_LIST,
         left,
-        px(MODEL_SEARCH_TOP + 70) + offset,
+        px(MODEL_LIST_TOP),
         model_width,
-        (footer - px(MODEL_SEARCH_TOP + 96) - offset).max(px(90)),
+        (footer - px(MODEL_LIST_TOP + 16)).max(px(90)),
     );
     place(IDCANCEL, px(12), px(BACK_TOP), px(174), px(32));
     place(IDOK, px(222), footer, px(109), px(32));

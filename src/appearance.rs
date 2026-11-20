@@ -779,9 +779,7 @@ unsafe fn draw_edit_hint(edit: H, dc: HDC, hint: &str) {
         return;
     }
     let id = GetDlgCtrlID(edit);
-    if (id as usize == SIDEBAR_SEARCH || matches!(id, options::SEARCH | options::MODEL_SEARCH))
-        && GetFocus() == edit
-    {
+    if (id as usize == SIDEBAR_SEARCH || id == options::SEARCH) && GetFocus() == edit {
         return;
     }
     let mut bounds: RECT = zeroed();
@@ -792,9 +790,6 @@ unsafe fn draw_edit_hint(edit: H, dc: HDC, hint: &str) {
     let flags = if GetDlgCtrlID(edit) as usize == INPUT_ID {
         SendMessageW(edit, EM_GETRECT, 0, (&mut bounds as *mut RECT) as isize);
         DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX
-    } else if id == options::MODEL_SEARCH {
-        bounds.left += 12;
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
     } else {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
     };
@@ -889,8 +884,7 @@ unsafe extern "system" fn edit_hint_proc(
         return DefSubclassProc(h, message, w, l);
     }
     let field = GetDlgCtrlID(h);
-    let is_search = field as usize == SIDEBAR_SEARCH
-        || matches!(field, options::SEARCH | options::MODEL_SEARCH);
+    let is_search = field as usize == SIDEBAR_SEARCH || field == options::SEARCH;
     if is_search
         && ((message == WM_CHAR && matches!(w, 10 | 13))
             || (message == WM_PASTE && search_paste_first_line(h)))
@@ -908,8 +902,6 @@ unsafe extern "system" fn edit_hint_proc(
     }
     let hint = if field == options::SEARCH {
         "Search settings"
-    } else if field == options::MODEL_SEARCH {
-        "Search models"
     } else if is_search {
         "Search chats"
     } else {
@@ -955,12 +947,8 @@ fn search_background() -> u32 {
 
 pub unsafe fn control_color(dc: HDC, h: H) -> isize {
     let id = GetDlgCtrlID(h) as usize;
-    if id == SIDEBAR_SEARCH || matches!(id as i32, options::SEARCH | options::MODEL_SEARCH) {
-        let bg = if id == options::MODEL_SEARCH as usize {
-            highlight_color(COMPOSER, 8)
-        } else {
-            search_background()
-        };
+    if id == SIDEBAR_SEARCH || id as i32 == options::SEARCH {
+        let bg = search_background();
         SetTextColor(dc, theme::color(NAV_INK));
         SetBkColor(dc, bg);
         SetDCBrushColor(dc, bg);
@@ -1956,7 +1944,6 @@ pub unsafe fn settings_label(dc: HDC, sidebar: bool, muted: bool) -> isize {
 pub enum SettingsButton {
     Navigation { active: bool },
     Back,
-    Filter { selected: bool },
     Action,
     Dropdown,
     Folder,
@@ -2018,10 +2005,7 @@ pub unsafe fn settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: Se
         kind,
         SettingsButton::Navigation { .. } | SettingsButton::Back
     );
-    let active = matches!(
-        kind,
-        SettingsButton::Navigation { active: true } | SettingsButton::Filter { selected: true }
-    );
+    let active = matches!(kind, SettingsButton::Navigation { active: true });
     let primary = matches!(kind, SettingsButton::Primary);
     let background = if navigation { NAV } else { COMPOSER };
     fill(dc, rect, background);
@@ -2107,7 +2091,7 @@ pub unsafe fn settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: Se
     );
     SetBkMode(dc, TRANSPARENT as i32);
     let mut label = rect;
-    if matches!(kind, SettingsButton::Filter { .. } | SettingsButton::Back) {
+    if matches!(kind, SettingsButton::Back) {
         label.left += 8;
         label.right -= 8;
     } else {

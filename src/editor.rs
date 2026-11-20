@@ -49,7 +49,7 @@ unsafe fn replace_text(edit: H, units: &[u16]) {
     SendMessageW(edit, EM_REPLACESEL, 1, input.as_ptr() as isize);
 }
 
-unsafe fn move_past_boundary(edit: H, toward_end: bool) -> bool {
+unsafe fn move_past_boundary(edit: H, toward_end: bool, extend: bool) -> bool {
     let mut first = 0u32;
     let mut last = 0u32;
     SendMessageW(
@@ -58,13 +58,31 @@ unsafe fn move_past_boundary(edit: H, toward_end: bool) -> bool {
         &mut first as *mut _ as usize,
         &mut last as *mut _ as isize,
     );
-    let line = SendMessageW(edit, EM_LINEFROMCHAR, last as usize, 0);
+    if first != last && !extend {
+        return false;
+    }
+    let (anchor, active) = if first != last {
+        let mut caret: POINT = zeroed();
+        let position = SendMessageW(edit, EM_POSFROMCHAR, first as usize, 0);
+        let at_first = position != -1
+            && GetCaretPos(&mut caret) != 0
+            && caret.x == position as i16 as i32
+            && caret.y == (position >> 16) as i16 as i32;
+        if at_first {
+            (last, first)
+        } else {
+            (first, last)
+        }
+    } else {
+        (first, last)
+    };
+    let line = SendMessageW(edit, EM_LINEFROMCHAR, active as usize, 0);
     let boundary = if toward_end {
         SendMessageW(edit, EM_GETLINECOUNT, 0, 0) - 1
     } else {
         0
     };
-    if first != last || line != boundary {
+    if line != boundary {
         return false;
     }
     let end = if toward_end {
@@ -72,7 +90,12 @@ unsafe fn move_past_boundary(edit: H, toward_end: bool) -> bool {
     } else {
         0
     };
-    SendMessageW(edit, EM_SETSEL, end as usize, end as isize);
+    let anchor = if extend {
+        anchor as usize
+    } else {
+        end as usize
+    };
+    SendMessageW(edit, EM_SETSEL, anchor, end as isize);
     SendMessageW(edit, EM_SCROLLCARET, 0, 0);
     true
 }
@@ -115,10 +138,9 @@ unsafe extern "system" fn edit_proc(
     }
     if message == WM_KEYDOWN
         && (key == VK_DOWN as usize || key == VK_UP as usize)
-        && !shifted()
-        && GetKeyState(VK_CONTROL as i32) >= 0
+        && (shifted() || GetKeyState(VK_CONTROL as i32) >= 0)
         && GetKeyState(VK_MENU as i32) >= 0
-        && move_past_boundary(edit, key == VK_DOWN as usize)
+        && move_past_boundary(edit, key == VK_DOWN as usize, shifted())
     {
         return 0;
     }
@@ -149,7 +171,7 @@ fn native_edit_keeps_indents_line_breaks_and_unicode_and_moves_down_to_end() {
         replace_text(edit, &sample.encode_utf16().collect::<Vec<_>>());
         assert_eq!(text(edit), "  first\r\n\tsecond\r\n\r\n  dernière — 🦀");
         SendMessageW(edit, EM_SETSEL, 0, 0);
-        assert!(!move_past_boundary(edit, true));
+        assert!(!move_past_boundary(edit, true, false));
         SendMessageW(edit, EM_SETSEL, 4, 4);
         SendMessageW(edit, WM_KEYDOWN, VK_UP as usize, 0);
         assert_eq!(SendMessageW(edit, EM_GETSEL, 0, 0), 0);
@@ -158,6 +180,25 @@ fn native_edit_keeps_indents_line_breaks_and_unicode_and_moves_down_to_end() {
         SendMessageW(edit, WM_KEYDOWN, VK_DOWN as usize, 0);
         let end = GetWindowTextLengthW(edit);
         assert_eq!(SendMessageW(edit, EM_GETSEL, 0, 0), end as isize * 65537);
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
+        let mut saved = [0u8; 256];
+        assert_ne!(GetKeyboardState(saved.as_mut_ptr()), 0);
+        for control in [false, true] {
+            let mut keys = saved;
+            keys[VK_SHIFT as usize] = 0x80;
+            keys[VK_CONTROL as usize] = if control { 0x80 } else { 0 };
+            keys[VK_MENU as usize] = 0;
+            assert_ne!(SetKeyboardState(keys.as_ptr()), 0);
+            SendMessageW(edit, EM_SETSEL, 4, 4);
+            SendMessageW(edit, WM_KEYDOWN, VK_UP as usize, 0);
+            let up = SendMessageW(edit, EM_GETSEL, 0, 0);
+            SendMessageW(edit, EM_SETSEL, start as usize, start);
+            SendMessageW(edit, WM_KEYDOWN, VK_DOWN as usize, 0);
+            let down = SendMessageW(edit, EM_GETSEL, 0, 0);
+            SetKeyboardState(saved.as_ptr());
+            assert_eq!(up, 4 << 16);
+            assert_eq!(down, start | ((end as isize) << 16));
+        }
         DestroyWindow(edit);
     }
 }
