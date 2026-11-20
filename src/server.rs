@@ -1,0 +1,147 @@
+//! Line-delimited JSON-RPC over a private child process's standard streams.
+use serde_json::{json, Value};
+use std::{
+    env,
+    io::{self, BufRead, BufReader, Write},
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub struct Server {
+    child: Child,
+    input: Option<Sender<Value>>,
+    pub events: Receiver<Result<Value, String>>,
+}
+impl Server {
+    pub fn launch(window: isize) -> io::Result<Self> {
+        let mut paths: Vec<PathBuf> = vec![];
+        if let Some(local) = env::var_os("LOCALAPPDATA") {
+            let bin = PathBuf::from(local).join("OpenAI/Codex/bin");
+            if let Ok(entries) = bin.read_dir() {
+                let mut versions: Vec<_> = entries
+                    .flatten()
+                    .map(|e| e.path().join("codex.exe"))
+                    .filter(|p| p.is_file())
+                    .collect();
+                versions.sort_by_key(|p| {
+                    std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok())
+                });
+                paths.extend(versions);
+            }
+        }
+        let path = env::var_os("PATH").unwrap_or_default();
+        paths.extend(
+            env::split_paths(&path)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join("codex.exe"))
+                .filter(|p| p.is_file()),
+        );
+        let exe = paths.first().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Install the official Codex CLI first.",
+            )
+        })?;
+        let mut child = Command::new(exe)
+            .arg("app-server")
+            .current_dir(crate::paths::data_dir()?)
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdout = child.stdout.take().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // Backpressure keeps a slow UI from accumulating an unlimited event backlog.
+        let (tx, events) = mpsc::sync_channel(32);
+        let (input, rx) = mpsc::channel::<Value>();
+        let wake = move || {
+            if window != 0 {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        window,
+                        super::SERVER_READY,
+                        0,
+                        0,
+                    );
+                }
+            }
+        };
+        let failures = tx.clone();
+        thread::spawn(move || {
+            for message in rx {
+                if writeln!(stdin, "{}", message)
+                    .and_then(|_| stdin.flush())
+                    .is_err()
+                {
+                    let _ = failures.send(Err("App server input closed.".into()));
+                    wake();
+                    break;
+                }
+            }
+        });
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                match line {
+                    Ok(s) => {
+                        if let Ok(v) = serde_json::from_str(&s) {
+                            if tx.send(Ok(v)).is_err() {
+                                return;
+                            }
+                            wake();
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(Err(
+                "App server disconnected. Reopen Codex Lite to reconnect.".into(),
+            ));
+            wake();
+        });
+        Ok(Self {
+            child,
+            input: Some(input),
+            events,
+        })
+    }
+    pub fn send(&self, v: Value) {
+        if let Some(input) = &self.input {
+            let _ = input.send(v);
+        }
+    }
+
+    pub fn release_remote_for_exit(&self) {
+        const ID: &str = "codex-lite-release-remote-before-exit";
+        self.send(json!({
+            "id": ID,
+            "method": "remoteControl/disable",
+            "params": {"ephemeral": true}
+        }));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match self.events.recv_timeout(remaining) {
+                Ok(Ok(message)) if message["id"] == ID => break,
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.input.take();
+        for _ in 0..20 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

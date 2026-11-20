@@ -1,0 +1,22 @@
+/target/
+/backups/
+/chat-settings/
+/chat-resume.json
+/attachments/
+/AGENTS.override.md
+/remote-devices.json
+/sketches/
+/Account Analytics Profile/
+/appearance.json
+/settings-tab.txt
+/window-placement.json
+/build.cmd
+/assets/logo-concepts/
+/assets/codex-lite-desktop-*.ico
+/assets/codex-lite.png
+/assets/observatory.bgr
+*.exe
+*.bak
+*.update-lock
+*.locations.json
+*.tmp

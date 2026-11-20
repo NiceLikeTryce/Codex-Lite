@@ -1,0 +1,487 @@
+use super::*;
+use appearance::MenuIcon;
+use std::os::windows::process::CommandExt;
+use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+
+const MENU_DATA: usize = 0x434d0000;
+#[derive(Clone)]
+struct MenuRow {
+    label: String,
+    label_font: HFONT,
+    icon: MenuIcon,
+    disabled: bool,
+    divider: bool,
+    submenu: bool,
+}
+
+struct MenuDrawing {
+    rows: Vec<MenuRow>,
+    font: HFONT,
+    dpi: i32,
+    min_width: u32,
+}
+thread_local! {
+    static DRAWING: RefCell<Option<MenuDrawing>> = const { RefCell::new(None) };
+}
+
+fn menu_row(data: usize) -> Option<(MenuRow, HFONT, i32, u32)> {
+    let index = data.checked_sub(MENU_DATA)?;
+    DRAWING.with(|state| {
+        let state = state.borrow();
+        let drawing = state.as_ref()?;
+        Some((
+            drawing.rows.get(index)?.clone(),
+            drawing.font,
+            drawing.dpi,
+            drawing.min_width,
+        ))
+    })
+}
+
+pub unsafe fn measure(owner: H, info: isize) -> bool {
+    let item = &mut *(info as *mut MEASUREITEMSTRUCT);
+    if item.CtlType != ODT_MENU {
+        return false;
+    }
+    let Some((row, font, dpi, min_width)) = menu_row(item.itemData) else {
+        return false;
+    };
+    let px = |value| value * dpi / 96;
+    let dc = GetDC(owner);
+    let mut size: SIZE = zeroed();
+    if dc != 0 {
+        let old = SelectObject(
+            dc,
+            if row.label_font == 0 {
+                font
+            } else {
+                row.label_font
+            },
+        );
+        let label = wide(&row.label);
+        GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32 - 1, &mut size);
+        SelectObject(dc, old);
+        ReleaseDC(owner, dc);
+    }
+    item.itemWidth = ((size.cx + px(65)).max(px(185)) as u32).max(min_width);
+    item.itemHeight = if row.divider { px(9) } else { px(31) } as u32;
+    true
+}
+
+pub unsafe fn draw(info: isize) -> bool {
+    let item = &*(info as *const DRAWITEMSTRUCT);
+    if item.CtlType != ODT_MENU {
+        return false;
+    }
+    let Some((row, font, dpi, _)) = menu_row(item.itemData) else {
+        return false;
+    };
+    let state = item.itemState;
+    appearance::draw_chat_menu(
+        item.hDC,
+        item.rcItem,
+        font,
+        row.label_font,
+        dpi,
+        &row.label,
+        row.icon,
+        row.divider,
+        row.disabled,
+        row.submenu,
+        state & ODS_SELECTED != 0,
+    );
+    true
+}
+
+pub unsafe fn add_row(
+    menu: HMENU,
+    id: usize,
+    label: &str,
+    glyph: &'static str,
+    disabled: bool,
+    submenu: HMENU,
+) {
+    add_icon_row(menu, id, label, MenuIcon::Glyph(glyph), disabled, submenu);
+}
+
+pub unsafe fn add_icon_row(
+    menu: HMENU,
+    id: usize,
+    label: &str,
+    icon: MenuIcon,
+    disabled: bool,
+    submenu: HMENU,
+) {
+    insert_row(menu, id, label, icon, disabled, submenu, 0);
+}
+
+pub unsafe fn add_font_row(menu: HMENU, id: usize, label: &str, glyph: &'static str, font: HFONT) {
+    insert_row(menu, id, label, MenuIcon::Glyph(glyph), false, 0, font);
+}
+
+unsafe fn insert_row(
+    menu: HMENU,
+    id: usize,
+    label: &str,
+    icon: MenuIcon,
+    disabled: bool,
+    submenu: HMENU,
+    label_font: HFONT,
+) {
+    let row = MenuRow {
+        label: label.to_owned(),
+        label_font,
+        icon,
+        disabled,
+        divider: label.is_empty(),
+        submenu: submenu != 0,
+    };
+    let data = DRAWING.with(|state| {
+        let mut state = state.borrow_mut();
+        let drawing = state.as_mut().expect("menu drawing is registered");
+        let data = MENU_DATA + drawing.rows.len();
+        drawing.rows.push(row);
+        data
+    });
+    let mut caption = wide(label);
+    let mut info: MENUITEMINFOW = zeroed();
+    info.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
+    info.fMask = MIIM_FTYPE | MIIM_ID | MIIM_DATA | MIIM_STATE | MIIM_STRING;
+    info.fType = MFT_OWNERDRAW;
+    info.fState = if disabled || label.is_empty() {
+        MFS_DISABLED
+    } else {
+        MFS_ENABLED
+    };
+    info.wID = id as u32;
+    info.dwItemData = data;
+    info.dwTypeData = caption.as_mut_ptr();
+    if submenu != 0 {
+        info.fMask |= MIIM_SUBMENU;
+        info.hSubMenu = submenu;
+    }
+    InsertMenuItemW(menu, GetMenuItemCount(menu) as u32, 1, &info);
+}
+
+pub unsafe fn themed_popup(
+    owner: H,
+    anchor: H,
+    font: HFONT,
+    flags: u32,
+    populate: impl FnOnce(HMENU),
+) -> usize {
+    let mut bounds: RECT = zeroed();
+    GetWindowRect(anchor, &mut bounds);
+    let x = if flags & TPM_RIGHTALIGN != 0 {
+        bounds.right
+    } else {
+        bounds.left
+    };
+    let y = if flags & TPM_BOTTOMALIGN != 0 {
+        bounds.top - 4
+    } else {
+        bounds.bottom + 4
+    };
+    popup_at(owner, POINT { x, y }, font, flags, 0, populate)
+}
+
+pub unsafe fn popup_at(
+    owner: H,
+    point: POINT,
+    font: HFONT,
+    flags: u32,
+    min_width: u32,
+    populate: impl FnOnce(HMENU),
+) -> usize {
+    let menu = CreatePopupMenu();
+    if menu == 0 {
+        return 0;
+    }
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(owner).max(96) as i32;
+    let previous = DRAWING.replace(Some(MenuDrawing {
+        rows: Vec::new(),
+        font,
+        dpi,
+        min_width,
+    }));
+    populate(menu);
+    let background = CreateSolidBrush(theme::color(appearance::SURFACE));
+    let mut style: MENUINFO = zeroed();
+    style.cbSize = std::mem::size_of::<MENUINFO>() as u32;
+    style.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS;
+    style.hbrBack = background;
+    SetMenuInfo(menu, &style);
+    let result = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | flags,
+        point.x,
+        point.y,
+        0,
+        owner,
+        std::ptr::null(),
+    );
+    DestroyMenu(menu);
+    DeleteObject(background);
+    DRAWING.replace(previous);
+    result as usize
+}
+
+#[cfg(test)]
+#[test]
+fn font_menu_previews_are_measured_in_their_own_font() {
+    unsafe {
+        let base = app_font("Arial", 18, 400);
+        let preview = app_font("Courier New", 18, 400);
+        let menu = CreatePopupMenu();
+        let previous = DRAWING.replace(Some(MenuDrawing {
+            rows: Vec::new(),
+            font: base,
+            dpi: 96,
+            min_width: 0,
+        }));
+        let sample = "WWWWWWWWWWWWWWWWWWWW";
+        add_row(menu, 1, sample, "", false, 0);
+        add_font_row(menu, 2, sample, "✓", preview);
+        let width = |index| {
+            let mut measurement = MEASUREITEMSTRUCT {
+                CtlType: ODT_MENU,
+                itemData: MENU_DATA + index,
+                ..zeroed()
+            };
+            assert!(measure(0, (&mut measurement as *mut _) as isize));
+            measurement.itemWidth
+        };
+        assert!(width(0) > width(1));
+        DestroyMenu(menu);
+        DRAWING.replace(previous);
+        DeleteObject(preview);
+        DeleteObject(base);
+    }
+}
+
+pub(crate) unsafe fn copy(owner: H, value: &str) -> bool {
+    let data = wide(value);
+    let block = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+    if block.is_null() {
+        return false;
+    }
+    let ptr = GlobalLock(block);
+    if ptr.is_null() {
+        GlobalFree(block);
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u16>(), data.len());
+    GlobalUnlock(block);
+    if OpenClipboard(owner) == 0 {
+        GlobalFree(block);
+        return false;
+    }
+    let ok = EmptyClipboard() != 0 && SetClipboardData(13, block as isize) != 0;
+    CloseClipboard();
+    if !ok {
+        GlobalFree(block);
+    }
+    ok
+}
+impl App {
+    pub fn rename_from_sidebar(&mut self, id: &str, previous: &str) {
+        let Some(values) = form::show_themed(
+            self.w,
+            "Rename chat",
+            vec![form::Field::text("Chat name", previous)],
+        ) else {
+            return;
+        };
+        let title = values[0].trim();
+        if !title.is_empty() && title != previous {
+            self.req(
+                Pending::Rename(id.to_owned(), title.to_owned()),
+                "thread/name/set",
+                json!({"threadId":id,"name":title}),
+            );
+        }
+    }
+    pub fn finish_title(&mut self, save: bool) {
+        unsafe {
+            if GetWindowLongPtrW(self.title_edit, GWL_STYLE) & WS_VISIBLE as isize == 0 {
+                return;
+            }
+            let title = text(self.title_edit);
+            let title = title.trim();
+            ShowWindow(self.title_edit, SW_HIDE);
+            ShowWindow(self.heading, SW_SHOWNA);
+            if save && !title.is_empty() && title != text(self.heading) && !self.selected.is_empty()
+            {
+                self.req(
+                    Pending::Rename(self.selected.clone(), title.to_owned()),
+                    "thread/name/set",
+                    json!({"threadId":self.selected,"name":title}),
+                );
+            }
+        }
+    }
+    unsafe fn desktop_actions(&self, action: &str) {
+        let link = format!("codex://threads/{}", self.selected);
+        if windows_sys::Win32::UI::Shell::ShellExecuteW(
+            self.w,
+            wide("open").as_ptr(),
+            wide(&link).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        ) <= 32
+        {
+            self.info("Could not open the installed Codex desktop app.");
+            return;
+        }
+        let shell = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let launch = std::process::Command::new(shell)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("desktop-menu.ps1"),
+            ])
+            .env("CODEX_LITE_MENU_TITLE", text(self.heading))
+            .env("CODEX_LITE_MENU_ACTION", action)
+            .creation_flags(0x08000000)
+            .spawn();
+        if launch.is_err() {
+            self.info("Click the chat title in the Codex desktop window.")
+        }
+    }
+    pub unsafe fn chat_menu(&mut self) {
+        let selected = themed_popup(self.w, self.heading, self.font, 0, |menu| {
+            let add =
+                |menu, id, label, glyph, disabled| add_row(menu, id, label, glyph, disabled, 0);
+            let has_chat = !self.selected.is_empty() && !self.loading;
+            let inactive = self.busy || self.loading;
+            add(menu, NEW, "New chat", "+", !self.can_new_chat());
+            add(menu, REFRESH_CHAT, "Refresh", "↻", !self.online);
+            if has_chat {
+                add(menu, 2010, "", "", true);
+                add(
+                    menu,
+                    1,
+                    if self.groups.pins.contains(&self.selected) {
+                        "Unpin chat"
+                    } else {
+                        "Pin chat"
+                    },
+                    "◇",
+                    false,
+                );
+                add(menu, 2, "Rename chat…", "✎", inactive);
+                add(
+                    menu,
+                    DIFF,
+                    if self.diff_mode {
+                        "Show conversation"
+                    } else {
+                        "Show file changes"
+                    },
+                    "≡",
+                    false,
+                );
+
+                let copies = CreatePopupMenu();
+                if copies != 0 {
+                    add(copies, 3, "Chat link", "↗", false);
+                    add(copies, 4, "Working directory", "▱", false);
+                    add(copies, 5, "Conversation as Markdown", "≡", false);
+                    add_row(menu, 2012, "Copy", "□", false, copies);
+                }
+
+                add(menu, 6, "Fork chat", "⑂", inactive);
+                add(menu, 11, "Codex scheduled tasks…", "◷", false);
+                add(menu, 13, "Lite Windows schedule…", "◷", false);
+                add(menu, 12, "Move to project…", "▱", false);
+                add(menu, 7, "Open in new window", "↗", inactive);
+                add(menu, 8, "Full menu in Codex…", "⋯", false);
+                add(menu, 2011, "", "", true);
+                add(menu, 9, "Archive chat…", "▣", inactive);
+                add(menu, 10, "Delete chat…", "×", inactive);
+            }
+        });
+        let id = selected as i32;
+        match id {
+            n if n == NEW as i32 => self.action(NEW, 0),
+            n if n == REFRESH_CHAT as i32 => self.action(REFRESH_CHAT, 0),
+            1 => self.toggle_pin(&self.selected.clone()),
+            n if n == DIFF as i32 => self.action(DIFF, 0),
+            2 => {
+                set(self.title_edit, &text(self.heading));
+                ShowWindow(self.heading, SW_HIDE);
+                ShowWindow(self.title_edit, SW_SHOWNA);
+                SetFocus(self.title_edit);
+                SendMessageW(self.title_edit, EM_SETSEL, 0, -1);
+            }
+            3..=5 => {
+                let value = match id {
+                    3 => format!("codex://threads/{}", self.selected),
+                    4 => self.workspace.clone(),
+                    _ => self
+                        .history
+                        .messages
+                        .iter()
+                        .map(|(_, who, body)| format!("## {who}\n\n{body}"))
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                };
+                if !copy(self.w, &value) {
+                    self.info("Clipboard unavailable.");
+                }
+            }
+            6 => self.req(
+                Pending::Fork,
+                "thread/fork",
+                json!({"threadId":self.selected,"cwd":self.workspace}),
+            ),
+            7 => {
+                if let Err(e) = std::env::current_exe().and_then(|p| {
+                    std::process::Command::new(p)
+                        .arg("--thread")
+                        .arg(&self.selected)
+                        .spawn()
+                }) {
+                    self.info(&e.to_string())
+                }
+            }
+            8 => self.desktop_actions(""),
+            11 => vanilla_tasks::manage(self.w, &self.selected, &self.workspace),
+            13 => schedule::edit(self),
+            12 => self.req(
+                Pending::Projects(Some(self.selected.clone())),
+                "project/list",
+                json!({"limit":200}),
+            ),
+            9 | 10 => {
+                let (message, method) = if id == 9 {
+                    ("Archive this chat?", "thread/archive")
+                } else {
+                    (
+                        "Permanently delete this chat and its history?",
+                        "thread/delete",
+                    )
+                };
+                if MessageBoxW(
+                    self.w,
+                    wide(message).as_ptr(),
+                    wide(&text(self.heading)).as_ptr(),
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                ) == IDYES
+                {
+                    self.req(
+                        Pending::Remove(self.selected.clone()),
+                        method,
+                        json!({"threadId":self.selected}),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}

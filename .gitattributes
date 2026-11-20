@@ -1,0 +1,9 @@
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.md text eol=lf
+*.rc text eol=lf
+*.ps1 text eol=lf
+*.ico binary
+*.wav binary
+*.bgr binary
