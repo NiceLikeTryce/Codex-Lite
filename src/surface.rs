@@ -691,23 +691,27 @@ unsafe fn paint_code_buttons(edit: H, dc: HDC, client: RECT) {
         if line_top(edit, line).is_none_or(|top| top > client.bottom + 4) {
             break;
         }
+        let mut buttons = [(zeroed::<RECT>(), false, false); 2];
+        let mut count = 0;
         for target in document::inline_targets_on_line(edit, line)
             .into_iter()
             .filter(|target| target.is_code())
+            .take(buttons.len())
         {
             let bounds = target.bounds(edit);
             if bounds.bottom > client.top
                 && bounds.top < client.bottom
                 && bounds.right > bounds.left
             {
-                appearance::draw_code_button(
-                    dc,
+                buttons[count] = (
                     bounds,
                     target.copy,
                     INLINE_HOVER.get() == Some((edit, target)),
                 );
+                count += 1;
             }
         }
+        appearance::draw_code_toolbar(dc, &buttons[..count], dpi);
     }
     RestoreDC(dc, clip);
     if font != 0 {

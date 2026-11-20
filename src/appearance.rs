@@ -1241,23 +1241,76 @@ unsafe fn round_fill(dc: HDC, bounds: RECT, color: u32) {
     SelectObject(dc, brush);
 }
 
-pub(super) unsafe fn draw_code_button(dc: HDC, mut bounds: RECT, copy: bool, hovered: bool) {
-    let tint = match (copy, hovered) {
-        (true, true) => 24,
-        (true, false) => 15,
-        (false, true) => 17,
-        (false, false) => 9,
+pub(super) unsafe fn draw_code_toolbar(dc: HDC, buttons: &[(RECT, bool, bool)], dpi: i32) {
+    let Some((first, ..)) = buttons.first() else {
+        return;
     };
-    round_fill(dc, bounds, highlight_color(COMPOSER, tint));
+    let last = buttons.last().unwrap().0;
+    let group = RECT {
+        right: last.right,
+        ..*first
+    };
+    round_fill(dc, group, highlight_color(COMPOSER, 10));
+    for &(bounds, copy, hovered) in buttons {
+        if hovered {
+            round_fill(dc, bounds, highlight_color(COMPOSER, 22));
+        }
+        draw_code_button(dc, bounds, copy, dpi);
+    }
+    if buttons.len() == 2 {
+        let x = (first.right + last.left) / 2;
+        let inset = 6 * dpi / 96;
+        SetDCBrushColor(dc, highlight_color(COMPOSER, 22));
+        FillRect(
+            dc,
+            &RECT {
+                left: x,
+                right: x + 1,
+                top: group.top + inset,
+                bottom: group.bottom - inset,
+            },
+            GetStockObject(DC_BRUSH),
+        );
+    }
+}
+
+unsafe fn draw_code_button(dc: HDC, mut bounds: RECT, copy: bool, dpi: i32) {
+    let scale = |px| px * dpi / 96;
+    let x = bounds.left + scale(7);
+    let y = (bounds.top + bounds.bottom) / 2;
+    let at = |dx, dy| POINT {
+        x: x + scale(dx),
+        y: y + scale(dy),
+    };
+    let pen = CreatePen(PS_SOLID, scale(1).max(1), theme::color(INK));
+    let old_pen = SelectObject(dc, pen);
+    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    if copy {
+        let back = [at(0, 2), at(0, -6), at(7, -6)];
+        Polyline(dc, back.as_ptr(), back.len() as i32);
+        Rectangle(dc, x + scale(3), y - scale(3), x + scale(11), y + scale(6));
+    } else {
+        let arrow = [at(5, -6), at(5, 2)];
+        let tip = [at(2, -1), arrow[1], at(8, -1)];
+        let tray = [at(0, 2), at(0, 5), at(10, 5), at(10, 2)];
+        for stroke in [&arrow[..], &tip, &tray] {
+            Polyline(dc, stroke.as_ptr(), stroke.len() as i32);
+        }
+    }
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
     let caption = wide(if copy { "Copy" } else { "Save" });
+    bounds.left += scale(21);
+    bounds.right -= scale(7);
     SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, theme::color(if copy || hovered { INK } else { MUTED }));
+    SetTextColor(dc, theme::color(INK));
     DrawTextW(
         dc,
         caption.as_ptr(),
         -1,
         &mut bounds,
-        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
     );
 }
 

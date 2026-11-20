@@ -322,13 +322,14 @@ impl InlineTarget {
             self.last as isize,
         );
         let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(edit).max(96) as i32;
-        let pad = if self.code { 8 * dpi / 96 } else { 0 };
+        let leading = if self.code { 22 * dpi / 96 } else { 0 };
+        let trailing = if self.code { 9 * dpi / 96 } else { 0 };
         let top = if self.code { 3 * dpi / 96 } else { 0 };
         let height = (theme::font_sizes().0 as i32 + if self.code { 7 } else { 6 }) * dpi / 96;
         RECT {
-            left: left.x - pad,
+            left: left.x - leading,
             top: left.y - top,
-            right: right.x + pad,
+            right: right.x + trailing,
             bottom: left.y - top + height,
         }
     }
@@ -483,7 +484,7 @@ fn header() -> String {
         (divider >> 8) & 255,
         (divider >> 16) & 255
     );
-    let color = appearance::highlight_color(appearance::COMPOSER, 5);
+    let color = appearance::highlight_color(appearance::COMPOSER, 3);
     let _ = write!(
         out,
         r"\red{}\green{}\blue{};",
@@ -1060,15 +1061,15 @@ fn code_panel(
     files: &FileLinks<'_>,
 ) {
     let caption_size = content_size.saturating_sub(2);
-    let controls = width - 240;
+    let controls = width - 360;
     let _ = write!(
         out,
-        r"\trowd\trgaph180\clbrdrl\brdrnil\clbrdrr\brdrnil\clbrdrt\brdrnil\clbrdrb\brdrnil\clcbpat14\cellx{width}\pard\intbl\ql\sb150\sa150\tqr\tx{controls}\f0\fs{caption_size}\cf6\b "
+        r"\trowd\trgaph180\clbrdrl\brdrnil\clbrdrr\brdrnil\clbrdrt\brdrnil\clbrdrb\brdrnil\clcbpat14\cellx{width}\pard\intbl\ql\sb125\sa125\tqr\tx{controls}\f3\fs{caption_size}\cf2\b "
     );
     rich_text(out, &language.chars().take(28).collect::<String>());
-    out.push_str(r"\b0\tab ");
+    out.push_str(r"\f0\b0\tab ");
     code_action(out, actions, "Copy", Action::CopyCode(code.to_owned()));
-    out.push_str(r"\~\~\~\~\~\~\~ ");
+    out.push_str(r"\f3\~\~\~\~\~\~\~\~\f0 ");
     code_action(
         out,
         actions,

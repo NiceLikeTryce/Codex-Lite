@@ -5502,13 +5502,12 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 memory as usize,
                 PRF_CLIENT as isize,
             );
-            for (point, strength) in [(copy_button, 15), (save_button, 9)] {
+            let fill = appearance::highlight_color(appearance::COMPOSER, 10);
+            for point in [copy_button, save_button] {
                 let target = document::inline_action_at(app.output, Some(point)).unwrap();
                 let button = target.bounds(app.output);
-                let fill = appearance::highlight_color(appearance::COMPOSER, strength);
                 let middle = (button.left + button.right) / 2;
                 assert_eq!(GetPixel(memory, middle, button.top + 2), fill);
-                assert_ne!(GetPixel(memory, button.left, button.top), fill);
             }
             // Native link decoration can draw an underline even when the
             // character format says it is off. Check the painted pixels too.
