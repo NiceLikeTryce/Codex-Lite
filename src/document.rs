@@ -329,7 +329,8 @@ fn start_link(out: &mut String, actions: &mut Vec<Action>, action: Action) {
     let index = actions.len();
     let style = match &action {
         Action::OpenLink(_) | Action::OpenPath(_) | Action::OpenQuestion(_) => r"\cf11\ul ",
-        Action::CopyCode(_) | Action::SaveCode { .. } => r"\cf1\highlight15\ulnone ",
+        Action::CopyCode(_) => r"\cf1\highlight15\ulnone\b ",
+        Action::SaveCode { .. } => r"\cf1\highlight16\ulnone\b ",
         _ => "",
     };
     actions.push(action);
@@ -438,7 +439,7 @@ fn header() -> String {
         (divider >> 8) & 255,
         (divider >> 16) & 255
     );
-    for strength in [5, 16] {
+    for strength in [5, 22, 13] {
         let color = appearance::highlight_color(appearance::COMPOSER, strength);
         let _ = write!(
             out,
@@ -1016,21 +1017,25 @@ fn code_panel(
     actions: &mut Vec<Action>,
     files: &FileLinks<'_>,
 ) {
-    const EDGE: &str = r"\brdrs\brdrw12\brdrcf13";
     let caption_size = content_size.saturating_sub(2);
     let controls = width - 240;
     let _ = write!(
         out,
-        r"\trowd\trgaph180\clbrdrl{EDGE}\clbrdrr{EDGE}\clbrdrt{EDGE}\clbrdrb{EDGE}\clcbpat14\cellx{width}\pard\intbl\ql\sb150\sa150\tqr\tx{controls}\f0\fs{caption_size}\cf6\b "
+        r"\trowd\trgaph180\clbrdrl\brdrnil\clbrdrr\brdrnil\clbrdrt\brdrnil\clbrdrb\brdrnil\clcbpat14\cellx{width}\pard\intbl\ql\sb150\sa150\tqr\tx{controls}\f0\fs{caption_size}\cf6\b "
     );
     rich_text(out, &language.chars().take(28).collect::<String>());
     out.push_str(r"\b0\tab ");
-    link(out, actions, "  Copy  ", Action::CopyCode(code.to_owned()));
-    out.push_str(r"\~\~ ");
     link(
         out,
         actions,
-        "  Save  ",
+        "\u{a0}\u{a0}⧉ Copy\u{a0}\u{a0}",
+        Action::CopyCode(code.to_owned()),
+    );
+    out.push_str(r"\~\~\~ ");
+    link(
+        out,
+        actions,
+        "\u{a0}\u{a0}↓ Save\u{a0}\u{a0}",
         Action::SaveCode {
             code: code.to_owned(),
             language: language.to_owned(),
@@ -1038,7 +1043,7 @@ fn code_panel(
     );
     let _ = write!(
         out,
-        r"\cell\row\trowd\trgaph180\clbrdrl{EDGE}\clbrdrr{EDGE}\clbrdrb{EDGE}\clcbpat10\cellx{width}\pard\intbl\ql\sb165\sa165\f3\fs{code_size}\cf1 "
+        r"\cell\row\trowd\trgaph180\clbrdrl\brdrnil\clbrdrr\brdrnil\clbrdrt\brdrnil\clbrdrb\brdrnil\clcbpat10\cellx{width}\pard\intbl\ql\sb165\sa165\f3\fs{code_size}\cf1 "
     );
     for (index, row) in code.split('\n').enumerate() {
         if index > 0 {
