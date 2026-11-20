@@ -337,11 +337,12 @@ impl InlineTarget {
             right.x
         };
         let height = (theme::font_sizes().0 as i32 + if self.code { 7 } else { 6 }) * dpi / 96;
+        let top = left.y + if self.code { 5 * dpi / 96 } else { 0 };
         RECT {
             left: left.x - leading,
-            top: left.y,
+            top,
             right: label_right + trailing,
-            bottom: left.y + height,
+            bottom: top + height,
         }
     }
 }
@@ -495,13 +496,32 @@ fn header() -> String {
         (divider >> 8) & 255,
         (divider >> 16) & 255
     );
-    let color = appearance::highlight_color(appearance::COMPOSER, 3);
+    let code_header = appearance::highlight_color(appearance::COMPOSER, 3);
+    let color = if code_header == bubble {
+        code_header ^ 1
+    } else {
+        code_header
+    };
     let _ = write!(
         out,
         r"\red{}\green{}\blue{};",
         color & 255,
         (color >> 8) & 255,
         (color >> 16) & 255,
+    );
+    let code_surface = appearance::highlight_color(appearance::COMPOSER, 1);
+    // The transcript compositor finds user bubbles by their fill color.
+    let code_surface = if code_surface == bubble {
+        code_surface ^ 1
+    } else {
+        code_surface
+    };
+    let _ = write!(
+        out,
+        r"\red{}\green{}\blue{};",
+        code_surface & 255,
+        (code_surface >> 8) & 255,
+        (code_surface >> 16) & 255,
     );
     out.push('}');
     out
@@ -1075,7 +1095,7 @@ fn code_panel(
     let controls = width - 585;
     let _ = write!(
         out,
-        r"\trowd\trgaph180\clbrdrl\brdrnil\clbrdrr\brdrnil\clbrdrt\brdrnil\clbrdrb\brdrnil\clcbpat14\cellx{width}\pard\intbl\ql\sb125\sa125\tqr\tx{controls}\f3\fs{caption_size}\cf2\b "
+        r"\trowd\trgaph180\clbrdrl\brdrnil\clbrdrr\brdrnil\clbrdrt\brdrnil\clbrdrb\brdrnil\clcbpat14\cellx{width}\pard\intbl\ql\sb125\sa200\tqr\tx{controls}\f3\fs{caption_size}\cf2\b "
     );
     rich_text(out, &language.chars().take(28).collect::<String>());
     out.push_str(r"\f0\b0\tab ");
@@ -1097,7 +1117,7 @@ fn code_panel(
     );
     let _ = write!(
         out,
-        r"\cell\row\trowd\trgaph180\clbrdrl\brdrnil\clbrdrr\brdrnil\clbrdrt\brdrnil\clbrdrb\brdrnil\clcbpat10\cellx{width}\pard\intbl\ql\sb165\sa165\f3\fs{code_size}\cf1 "
+        r"\cell\row\trowd\trgaph180\clbrdrl\brdrnil\clbrdrr\brdrnil\clbrdrt\brdrnil\clbrdrb\brdrnil\clcbpat15\cellx{width}\pard\intbl\ql\sb165\sa165\f3\fs{code_size}\cf1 "
     );
     for (index, row) in code.split('\n').enumerate() {
         if index > 0 {

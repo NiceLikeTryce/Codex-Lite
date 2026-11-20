@@ -5424,6 +5424,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             let after_panel = transcript_position(app.output, "the guide");
             assert!(code_label.x < copy_button.left && copy_button.right <= save_button.left);
             assert_eq!(copy_button.top, save_button.top);
+            assert!(copy_button.top >= code_label.y + 5);
             assert!(copy_button.bottom < code_line.y && code_line.y < after_panel.y);
             unsafe extern "system" fn capture_context_link(
                 window: H,
@@ -5522,6 +5523,24 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 let middle = (button.left + button.right) / 2;
                 assert_eq!(GetPixel(memory, middle, button.top + 2), fill);
             }
+            let mut format: RECT = zeroed();
+            SendMessageW(
+                app.output,
+                EM_GETRECT,
+                0,
+                (&mut format as *mut RECT) as isize,
+            );
+            assert!(
+                surface::copy_button(
+                    app.output,
+                    POINT {
+                        x: format.right - 8,
+                        y: code_line.y + 3
+                    }
+                )
+                .is_none(),
+                "Assistant code panels cannot use the user-prompt hover copy control."
+            );
             // Native link decoration can draw an underline even when the
             // character format says it is off. Check the painted pixels too.
             let mut caption_left: POINT = zeroed();
