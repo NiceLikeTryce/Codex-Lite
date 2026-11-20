@@ -6,6 +6,14 @@ In testing while idle, **Codex Lite’s interface used about 20 MB of RAM**, and
 
 Includes chat and diffs, model and reasoning controls, scheduled tasks, usage, and remote access. Customize themes, fonts, shortcuts, and window behavior.
 
+## Screenshots
+
+| Pinned and Other expanded | Pinned and Other collapsed |
+| --- | --- |
+| ![Three pinned chats, three other chats, and a sample coding conversation](assets/screenshots/groups-expanded.png) | ![Pinned and Other collapsed while the conversation stays open](assets/screenshots/groups-collapsed.png) |
+| **Chat list collapsed** | **Settings → Models** |
+| ![The conversation and composer centered with the sidebar closed](assets/screenshots/sidebar-collapsed.png) | ![Model defaults and visibility switches in Settings](assets/screenshots/settings-models.png) |
+
 ## Install and update
 
 1. Install the official Codex app or CLI and sign in.
