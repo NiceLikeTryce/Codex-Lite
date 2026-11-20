@@ -273,7 +273,7 @@ impl App {
         let busy = self.chat_running(&id);
         let choice = chatmenu::popup_at(self.w, pt, self.font, 0, 0, |menu| {
             let pin = if pinned { "Unpin chat" } else { "Pin chat" };
-            chatmenu::add_row(menu, 1, pin, "◇", false, 0);
+            chatmenu::add_icon_row(menu, 1, pin, appearance::MenuIcon::Pin, false, 0);
             chatmenu::add_row(menu, 2, "Rename chat…", "✎", busy, 0);
         });
         match choice {

@@ -363,7 +363,7 @@ impl App {
             add(menu, REFRESH_CHAT, "Refresh", "↻", !self.online);
             if has_chat {
                 add(menu, 2010, "", "", true);
-                add(
+                add_icon_row(
                     menu,
                     1,
                     if self.groups.pins.contains(&self.selected) {
@@ -371,8 +371,9 @@ impl App {
                     } else {
                         "Pin chat"
                     },
-                    "◇",
+                    MenuIcon::Pin,
                     false,
+                    0,
                 );
                 add(menu, 2, "Rename chat…", "✎", inactive);
                 add(

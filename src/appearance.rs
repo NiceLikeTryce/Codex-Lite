@@ -304,6 +304,7 @@ pub enum MenuIcon {
     Copy,
     Document,
     Download,
+    Pin,
 }
 
 unsafe fn draw_menu_icon(dc: HDC, mut rect: RECT, dpi: i32, icon: MenuIcon, flags: u32) {
@@ -367,6 +368,20 @@ unsafe fn draw_menu_icon(dc: HDC, mut rect: RECT, dpi: i32, icon: MenuIcon, flag
                     line(&[(8., 2.), (8., 10.5)]);
                     line(&[(4.5, 7.), (8., 10.5), (11.5, 7.)]);
                     line(&[(2., 11.), (2., 14.), (14., 14.), (14., 11.)]);
+                }
+                MenuIcon::Pin => {
+                    line(&[
+                        (9., 2.),
+                        (14., 7.),
+                        (11.5, 7.5),
+                        (9.7, 9.3),
+                        (9.7, 12.),
+                        (4., 6.3),
+                        (6.7, 6.3),
+                        (8.5, 4.5),
+                        (9., 2.),
+                    ]);
+                    line(&[(6.85, 9.15), (2., 14.)]);
                 }
                 MenuIcon::Glyph(_) => {}
             }
