@@ -73,6 +73,32 @@ pub fn save_download(owner: super::H, name: &str) -> Result<Option<String>> {
     save(owner, "Save link as", name, &[], PCWSTR::null())
 }
 
+pub fn save_code(owner: super::H, language: &str) -> Result<Option<String>> {
+    let language = language.to_ascii_lowercase();
+    let extension = match language.as_str() {
+        "rust" | "rs" => "rs",
+        "python" | "py" => "py",
+        "javascript" | "js" => "js",
+        "typescript" | "ts" => "ts",
+        "shell" | "bash" | "sh" | "zsh" => "sh",
+        "powershell" | "ps1" => "ps1",
+        "c++" | "cpp" => "cpp",
+        "c#" | "csharp" => "cs",
+        "c" | "css" | "go" | "html" | "java" | "json" | "lua" | "sql" | "toml" | "xml" | "yaml" => {
+            language.as_str()
+        }
+        _ => "txt",
+    };
+    let extension_value = HSTRING::from(extension);
+    save(
+        owner,
+        "Save code snippet",
+        &format!("snippet.{extension}"),
+        &[],
+        PCWSTR(extension_value.as_ptr()),
+    )
+}
+
 fn save(
     owner: super::H,
     title: &str,

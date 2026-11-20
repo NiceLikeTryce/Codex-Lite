@@ -1599,6 +1599,16 @@ impl App {
                     "Clipboard unavailable."
                 });
             }
+            document::Action::SaveCode { code, language } => {
+                match workspace::save_code(self.w, &language) {
+                    Ok(Some(path)) => match std::fs::write(path, code) {
+                        Ok(()) => self.info("Code saved"),
+                        Err(error) => self.info(&format!("Could not save code. {error}")),
+                    },
+                    Ok(None) => {}
+                    Err(error) => self.info(&format!("Could not open the save dialog. {error}")),
+                }
+            }
             document::Action::ToggleWork(id) => {
                 let Some(summary) = self.history.work.get_mut(&id) else {
                     return;
@@ -5368,11 +5378,23 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             SendMessageW(app.output, EM_SETSEL, 0, 0);
             assert!(matches!(
                 &app.transcript_actions[2],
+                document::Action::SaveCode { code, language } if code == "let value = 7;" && language == "rust"
+            ));
+            assert!(matches!(
+                &app.transcript_actions[3],
                 document::Action::OpenLink(url) if url == "https://example.com/guide_(windows)"
             ));
             let rendered =
                 document::transcript(app.output, &app.history, Path::new(&app.workspace));
             assert!(rendered.rtf.contains(r"\fldrslt \cf11\ul the guide"));
+            let code_label = transcript_position(app.output, "rust");
+            let copy_button = transcript_position(app.output, "Copy");
+            let save_button = transcript_position(app.output, "Save");
+            let code_line = transcript_position(app.output, "let value");
+            let after_panel = transcript_position(app.output, "the guide");
+            assert!(code_label.x < copy_button.x && copy_button.x < save_button.x);
+            assert_eq!(copy_button.y, save_button.y);
+            assert!(copy_button.y < code_line.y && code_line.y < after_panel.y);
             unsafe extern "system" fn capture_context_link(
                 window: H,
                 message: u32,
@@ -5387,7 +5409,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 {
                     let link = &*(b as *const document::LinkNotification);
                     let edit = link.header.hwndFrom;
-                    if let Some((index, Some(_))) = document::clicked_action(edit, link) {
+                    if let Some((index, _)) = document::clicked_action(edit, link) {
                         *(data as *mut Option<usize>) = Some(index);
                         return 1;
                     }
@@ -5404,7 +5426,12 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 ),
                 0
             );
-            for (caption, action) in [("the guide", 2), ("the manifest", 3)] {
+            for (caption, action, mouse_down, mouse_up, button) in [
+                ("Copy", 1, WM_LBUTTONDOWN, WM_LBUTTONUP, 1),
+                ("Save", 2, WM_LBUTTONDOWN, WM_LBUTTONUP, 1),
+                ("the guide", 3, WM_RBUTTONDOWN, WM_RBUTTONUP, 2),
+                ("the manifest", 4, WM_RBUTTONDOWN, WM_RBUTTONUP, 2),
+            ] {
                 let caption = wide(caption);
                 let mut link_query = FindText {
                     start: 0,
@@ -5429,8 +5456,8 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                     center as isize,
                 );
                 let coords = (point.x + 1) as isize | (((point.y + 4) as isize) << 16);
-                SendMessageW(app.output, WM_RBUTTONDOWN, 2, coords);
-                SendMessageW(app.output, WM_RBUTTONUP, 0, coords);
+                SendMessageW(app.output, mouse_down, button, coords);
+                SendMessageW(app.output, mouse_up, 0, coords);
                 assert_eq!(context_action.take(), Some(action));
             }
             windows_sys::Win32::UI::Shell::RemoveWindowSubclass(w, Some(capture_context_link), 81);

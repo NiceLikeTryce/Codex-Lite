@@ -1181,7 +1181,7 @@ fn sidebar_hover_resets_until_the_pointer_moves() {
     }
 }
 
-fn highlight_color(background: u32, strength: u32) -> u32 {
+pub(super) fn highlight_color(background: u32, strength: u32) -> u32 {
     let surface = theme::color(background);
     let ink = theme::color(INK);
     [0, 8, 16].into_iter().fold(0, |color, shift| {

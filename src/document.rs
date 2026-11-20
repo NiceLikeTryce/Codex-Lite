@@ -1,7 +1,7 @@
 //! Native Rich Edit formatting; the transcript stays selectable and accessible.
 use super::*;
 use crate::file_links::FileLinks;
-use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
 use std::fmt::Write;
 
@@ -111,6 +111,7 @@ const IMAGE_END: u16 = 0xe015;
 pub enum Action {
     ToggleWork(String),
     CopyCode(String),
+    SaveCode { code: String, language: String },
     OpenLink(String),
     OpenPath(std::path::PathBuf),
     OpenQuestion(String),
@@ -328,6 +329,7 @@ fn start_link(out: &mut String, actions: &mut Vec<Action>, action: Action) {
     let index = actions.len();
     let style = match &action {
         Action::OpenLink(_) | Action::OpenPath(_) | Action::OpenQuestion(_) => r"\cf11\ul ",
+        Action::CopyCode(_) | Action::SaveCode { .. } => r"\cf1\highlight15\ulnone ",
         _ => "",
     };
     actions.push(action);
@@ -380,7 +382,7 @@ fn rich_text(out: &mut String, s: &str) {
 fn header() -> String {
     let face = theme::general(|settings| settings.content_face.name());
     let mut out = format!(
-        r"{{\rtf1\ansi\deff0\uc1{{\fonttbl{{\f0 {face};}}{{\f1 {face};}}{{\f2 {face};}}}}{{\colortbl;",
+        r"{{\rtf1\ansi\deff0\uc1{{\fonttbl{{\f0 {face};}}{{\f1 {face};}}{{\f2 {face};}}{{\f3\fmodern Consolas;}}}}{{\colortbl;",
     );
     for (r, g, b) in [
         (223, 242, 248),
@@ -436,6 +438,16 @@ fn header() -> String {
         (divider >> 8) & 255,
         (divider >> 16) & 255
     );
+    for strength in [5, 16] {
+        let color = appearance::highlight_color(appearance::COMPOSER, strength);
+        let _ = write!(
+            out,
+            r"\red{}\green{}\blue{};",
+            color & 255,
+            (color >> 8) & 255,
+            (color >> 16) & 255,
+        );
+    }
     out.push('}');
     out
 }
@@ -940,6 +952,104 @@ fn compact_table(
 }
 
 fn assistant_message(
+    out: &mut String,
+    body: &str,
+    width: i32,
+    content: u32,
+    code: u32,
+    actions: &mut Vec<Action>,
+    files: &FileLinks<'_>,
+    measure: impl Fn(&str) -> i32,
+) {
+    let mut offset = 0;
+    if body.contains("\x60\x60\x60") || body.contains("~~~") {
+        let mut depth = 0;
+        let mut block = None;
+        for (event, range) in Parser::new(body).into_offset_iter() {
+            match event {
+                Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) if depth == 0 => {
+                    block = Some((range.start, info, String::new()));
+                    depth += 1;
+                }
+                Event::Start(_) => depth += 1,
+                Event::Text(text) => {
+                    if let Some((_, _, body)) = &mut block {
+                        body.push_str(&text);
+                    }
+                }
+                Event::End(end) => {
+                    depth -= 1;
+                    if end != TagEnd::CodeBlock {
+                        continue;
+                    }
+                    if let Some((start, info, body_code)) = block.take() {
+                        let prose = body[offset..start].trim_matches(['\r', '\n']);
+                        assistant_prose(out, prose, width, content, code, actions, files, &measure);
+                        let language = info.split_whitespace().next().unwrap_or("Text");
+                        let body_code = body_code.strip_suffix('\n').unwrap_or(&body_code);
+                        code_panel(
+                            out, language, body_code, width, content, code, actions, files,
+                        );
+                        offset = range.end;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let after = &body[offset..];
+    let after = if offset == 0 {
+        after
+    } else {
+        after.trim_start_matches(['\r', '\n'])
+    };
+    assistant_prose(out, after, width, content, code, actions, files, measure);
+}
+
+fn code_panel(
+    out: &mut String,
+    language: &str,
+    code: &str,
+    width: i32,
+    content_size: u32,
+    code_size: u32,
+    actions: &mut Vec<Action>,
+    files: &FileLinks<'_>,
+) {
+    const EDGE: &str = r"\brdrs\brdrw12\brdrcf13";
+    let caption_size = content_size.saturating_sub(2);
+    let controls = width - 240;
+    let _ = write!(
+        out,
+        r"\trowd\trgaph180\clbrdrl{EDGE}\clbrdrr{EDGE}\clbrdrt{EDGE}\clbrdrb{EDGE}\clcbpat14\cellx{width}\pard\intbl\ql\sb150\sa150\tqr\tx{controls}\f0\fs{caption_size}\cf6\b "
+    );
+    rich_text(out, &language.chars().take(28).collect::<String>());
+    out.push_str(r"\b0\tab ");
+    link(out, actions, "  Copy  ", Action::CopyCode(code.to_owned()));
+    out.push_str(r"\~\~ ");
+    link(
+        out,
+        actions,
+        "  Save  ",
+        Action::SaveCode {
+            code: code.to_owned(),
+            language: language.to_owned(),
+        },
+    );
+    let _ = write!(
+        out,
+        r"\cell\row\trowd\trgaph180\clbrdrl{EDGE}\clbrdrr{EDGE}\clbrdrb{EDGE}\clcbpat10\cellx{width}\pard\intbl\ql\sb165\sa165\f3\fs{code_size}\cf1 "
+    );
+    for (index, row) in code.split('\n').enumerate() {
+        if index > 0 {
+            out.push_str(r"\line ");
+        }
+        linked_text(out, row, actions, files);
+    }
+    out.push_str(r"\cell\row\pard ");
+}
+
+fn assistant_prose(
     out: &mut String,
     body: &str,
     width: i32,
