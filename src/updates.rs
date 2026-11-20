@@ -15,7 +15,8 @@ use windows_sys::Win32::Security::Cryptography::{
 pub const BUTTON: i32 = 2333;
 pub const STATUS: i32 = 2334;
 pub const READY: u32 = WM_APP + 91;
-const REPO: &str = "repos/NiceLikeTryce/Codex-Lite";
+// A replacement repository gets its own ID even when it reuses the same name.
+const REPO: &str = "repositories/1465706880";
 const ASSET: &str = "Codex-Lite-windows-x64.exe";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_BYTES: usize = 64 * 1024 * 1024;
