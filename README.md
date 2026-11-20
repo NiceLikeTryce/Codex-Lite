@@ -4,7 +4,7 @@
 
 In testing while idle, **Codex Lite’s interface used about 20 MB of RAM**, and the full ChatGPT desktop testing used about **1,800 MB while idle**. The Lite figure excludes the app server and optional web views.
 
-Includes chat and diffs, model and reasoning controls, scheduled tasks, usage, and remote access. Customize themes, fonts, shortcuts, and window behavior.
+Includes model and reasoning controls, scheduled tasks, usage, and remote access. Customize themes, fonts, shortcuts, and window behavior.
 
 ## Screenshots
 
