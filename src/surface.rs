@@ -300,21 +300,21 @@ struct PromptRows {
 struct PromptImages {
     edit: H,
     anchors: Vec<(isize, Rc<images::Thumbnail>)>,
-    image_only: Vec<usize>,
+    without_copy: Vec<usize>,
 }
 
 pub unsafe fn set_prompt_images(
     edit: H,
     pictures: Vec<Rc<images::Thumbnail>>,
-    image_only: Vec<usize>,
+    without_copy: Vec<usize>,
 ) {
-    let next = (!pictures.is_empty() || !image_only.is_empty()).then(|| PromptImages {
+    let next = (!pictures.is_empty() || !without_copy.is_empty()).then(|| PromptImages {
         edit,
         anchors: document::image_anchors(edit, pictures.len())
             .into_iter()
             .map(|(index, character)| (character, pictures[index].clone()))
             .collect(),
-        image_only,
+        without_copy,
     });
     PROMPT_IMAGES.with(|active| *active.borrow_mut() = next);
 }
@@ -511,10 +511,10 @@ pub(super) unsafe fn copy_button(edit: H, point: POINT) -> Option<RECT> {
             let images = images.borrow();
             images
                 .as_ref()
-                .filter(|images| images.edit == edit && !images.image_only.is_empty())
+                .filter(|images| images.edit == edit && !images.without_copy.is_empty())
                 .is_some_and(|images| {
                     document::prompt_at(edit, point)
-                        .is_some_and(|index| images.image_only.contains(&index))
+                        .is_some_and(|index| images.without_copy.contains(&index))
                 })
         }) {
             return None;

@@ -104,6 +104,7 @@ const STEER_STATUS_TIMER: usize = 94;
 const TRANSCRIPT_TOP: i32 = 86;
 const COMPOSER_BOTTOM: i32 = 83;
 const COMPOSER_GAP: i32 = 18;
+const COMPOSER_MAX_LINES: i32 = 13;
 const TITLE_EDIT: usize = 141;
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 fn wide(s: &str) -> Vec<u16> {
@@ -1770,6 +1771,7 @@ impl App {
             (client.bottom - COMPOSER_BOTTOM - TRANSCRIPT_TOP - COMPOSER_GAP - chip_space - 64)
                 .max(minimum);
         let desired = lines
+            .min(COMPOSER_MAX_LINES)
             .saturating_mul(line_height)
             .saturating_add(12)
             .max(minimum);
@@ -1778,7 +1780,7 @@ impl App {
             self.composer_height = height;
             self.layout_composer();
         }
-        if desired <= maximum {
+        if lines <= COMPOSER_MAX_LINES && desired <= maximum {
             let first = SendMessageW(self.input, EM_GETFIRSTVISIBLELINE, 0, 0);
             if first > 0 {
                 SendMessageW(self.input, EM_LINESCROLL, 0, -first);
@@ -2469,7 +2471,7 @@ impl App {
                     .then(|| surface::line_top(self.output, first))
                     .flatten();
                 SendMessageW(self.output, WM_SETREDRAW, 0, 0);
-                let (rtf, pictures, image_only_prompts) = if self.diff_mode {
+                let (rtf, pictures, prompts_without_copy) = if self.diff_mode {
                     self.transcript_actions.clear();
                     (document::diff(&s), Vec::new(), Vec::new())
                 } else {
@@ -2482,7 +2484,7 @@ impl App {
                     (
                         transcript.rtf,
                         transcript.pictures,
-                        transcript.image_only_prompts,
+                        transcript.prompts_without_copy,
                     )
                 };
                 surface::prompt_rounding(
@@ -2496,7 +2498,7 @@ impl App {
                         .any(|action| matches!(action, document::Action::SaveCode { .. })),
                 );
                 document::display(self.output, rtf);
-                surface::set_prompt_images(self.output, pictures, image_only_prompts);
+                surface::set_prompt_images(self.output, pictures, prompts_without_copy);
                 let restored_bookmark = !self.loading
                     && !self.diff_mode
                     && self
@@ -5761,6 +5763,20 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 };
                 assert_eq!(document::prompt_at(edit, click), Some(0));
             }
+            app.history
+                .update("short", "You", "~~~rust\nlet sample = 42;\n~~~", false);
+            app.dirty = true;
+            app.render();
+            SendMessageW(edit, WM_PRINTCLIENT, memory as usize, PRF_CLIENT as isize);
+            let code = transcript_position(edit, "let sample");
+            assert!(surface::copy_button(
+                edit,
+                POINT {
+                    x: code.x + 1,
+                    y: code.y + 3
+                }
+            )
+            .is_none());
             SelectObject(dc, previous_font);
             DeleteObject(font);
             SelectObject(memory, previous_bitmap);
@@ -5983,15 +5999,15 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             let deal = position(find("Bundle deal"));
             assert!(deal.x > seller.x && deal.y == seller.y);
             assert!(text(edit).contains("$11.99"));
-            let draft = (1..=14)
-                .map(|i| format!("Draft line {i}"))
-                .collect::<Vec<_>>()
-                .join("\r\n");
-            set(app.input, &draft);
-            let end = GetWindowTextLengthW(app.input);
-            SendMessageW(app.input, EM_SETSEL, end as usize, end as isize);
-            SendMessageW(app.input, EM_SCROLLCARET, 0, 0);
+            let draft = |lines| {
+                (1..=lines)
+                    .map(|i| format!("Draft line {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\r\n")
+            };
+            set(app.input, &draft(13));
             app.controls();
+            let capped_height = app.composer_height;
             let mut visible: RECT = zeroed();
             SendMessageW(
                 app.input,
@@ -6000,7 +6016,19 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 (&mut visible as *mut RECT) as isize,
             );
             assert_eq!(SendMessageW(app.input, EM_GETFIRSTVISIBLELINE, 0, 0), 0);
-            assert!(visible.bottom - visible.top >= 14 * app.composer_line_height());
+            let line_height = app.composer_line_height();
+            assert!((13 * line_height..14 * line_height).contains(&(visible.bottom - visible.top)));
+            set(app.input, &draft(20));
+            app.controls();
+            assert_eq!(app.composer_height, capped_height);
+            assert_ne!(
+                GetWindowLongPtrW(app.input, GWL_STYLE) & WS_VSCROLL as isize,
+                0
+            );
+            let end = GetWindowTextLengthW(app.input);
+            SendMessageW(app.input, EM_SETSEL, end as usize, end as isize);
+            SendMessageW(app.input, EM_SCROLLCARET, 0, 0);
+            assert!(SendMessageW(app.input, EM_GETFIRSTVISIBLELINE, 0, 0) > 0);
             DestroyWindow(w);
         }
     }

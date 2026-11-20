@@ -123,7 +123,7 @@ pub struct Rendered {
     pub rtf: String,
     pub actions: Vec<Action>,
     pub pictures: Vec<std::rc::Rc<images::Thumbnail>>,
-    pub image_only_prompts: Vec<usize>,
+    pub prompts_without_copy: Vec<usize>,
 }
 #[repr(C, packed(4))]
 pub struct LinkNotification {
@@ -336,13 +336,12 @@ impl InlineTarget {
         } else {
             right.x
         };
-        let top = if self.code { 3 * dpi / 96 } else { 0 };
         let height = (theme::font_sizes().0 as i32 + if self.code { 7 } else { 6 }) * dpi / 96;
         RECT {
             left: left.x - leading,
-            top: left.y - top,
+            top: left.y,
             right: label_right + trailing,
-            bottom: left.y - top + height,
+            bottom: left.y + height,
         }
     }
 }
@@ -1426,7 +1425,7 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
     let mut actions = Vec::new();
     let mut prompt_index = 0;
     let mut rendered_pictures = Vec::new();
-    let mut image_only_prompts = Vec::new();
+    let mut prompts_without_copy = Vec::new();
     for (i, (id, speaker, body)) in history
         .messages
         .iter()
@@ -1452,8 +1451,10 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let image_only = body.is_empty() && !pictures.is_empty();
-            if image_only {
-                image_only_prompts.push(prompt_index);
+            if image_only
+                || Parser::new(body).any(|event| matches!(event, Event::Start(Tag::CodeBlock(_))))
+            {
+                prompts_without_copy.push(prompt_index);
             }
             let bottom_padding = twips(if image_only { 8 } else { PROMPT_BOTTOM_PADDING });
             let image_width = |picture: &Option<std::rc::Rc<images::Thumbnail>>| {
@@ -1587,7 +1588,7 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
         rtf: out,
         actions,
         pictures: rendered_pictures,
-        image_only_prompts,
+        prompts_without_copy,
     }
 }
 pub fn diff(text: &str) -> String {

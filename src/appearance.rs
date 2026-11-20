@@ -1276,7 +1276,11 @@ pub(super) unsafe fn draw_code_toolbar(dc: HDC, buttons: &[(RECT, bool, bool)], 
 
 unsafe fn draw_code_button(dc: HDC, mut bounds: RECT, copy: bool, dpi: i32) {
     let scale = |px| px * dpi / 96;
-    let x = bounds.left + scale(7);
+    let caption = wide(if copy { "Copy" } else { "Save" });
+    let mut size: SIZE = zeroed();
+    GetTextExtentPoint32W(dc, caption.as_ptr(), (caption.len() - 1) as i32, &mut size);
+    let content_width = scale(16) + size.cx;
+    let x = bounds.left + ((bounds.right - bounds.left - content_width) / 2).max(0);
     let y = (bounds.top + bounds.bottom) / 2;
     let at = |dx, dy| POINT {
         x: x + scale(dx),
@@ -1300,9 +1304,7 @@ unsafe fn draw_code_button(dc: HDC, mut bounds: RECT, copy: bool, dpi: i32) {
     SelectObject(dc, old_brush);
     SelectObject(dc, old_pen);
     DeleteObject(pen);
-    let caption = wide(if copy { "Copy" } else { "Save" });
-    bounds.left += scale(21);
-    bounds.right -= scale(5);
+    bounds.left = x + scale(16);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, theme::color(INK));
     DrawTextW(
