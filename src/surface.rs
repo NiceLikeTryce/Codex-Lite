@@ -693,12 +693,11 @@ unsafe fn paint_code_buttons(edit: H, dc: HDC, client: RECT) {
         }
         let mut buttons = [(zeroed::<RECT>(), false, false); 2];
         let mut count = 0;
-        for target in document::inline_targets_on_line(edit, line)
+        for (target, bounds) in document::inline_targets_with_bounds(edit, line)
             .into_iter()
-            .filter(|target| target.is_code())
+            .filter(|(target, _)| target.is_code())
             .take(buttons.len())
         {
-            let bounds = target.bounds(edit);
             if bounds.bottom > client.top
                 && bounds.top < client.bottom
                 && bounds.right > bounds.left

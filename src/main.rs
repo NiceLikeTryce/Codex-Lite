@@ -5412,19 +5412,25 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 0,
                 transcript_index(app.output, "rust"),
             );
-            let buttons: Vec<_> = document::inline_targets_on_line(app.output, heading_line)
+            let buttons: Vec<_> = document::inline_targets_with_bounds(app.output, heading_line)
                 .into_iter()
-                .filter(|target| target.is_code())
-                .map(|target| (target.action, target.bounds(app.output)))
+                .filter(|(target, _)| target.is_code())
+                .map(|(target, bounds)| (target.action, bounds))
                 .collect();
             assert_eq!(buttons.len(), 2);
             let copy_button = buttons[0].1;
             let save_button = buttons[1].1;
             let code_line = transcript_position(app.output, "let value");
             let after_panel = transcript_position(app.output, "the guide");
-            assert!(code_label.x < copy_button.left && copy_button.right <= save_button.left);
+            assert!(code_label.x < copy_button.left);
+            assert_eq!(copy_button.right, save_button.left);
+            assert!(
+                ((copy_button.right - copy_button.left) - (save_button.right - save_button.left))
+                    .abs()
+                    <= 1
+            );
             assert_eq!(copy_button.top, save_button.top);
-            assert!(copy_button.top >= code_label.y + 5);
+            assert!(copy_button.top >= code_label.y + 9);
             assert!(copy_button.bottom < code_line.y && code_line.y < after_panel.y);
             unsafe extern "system" fn capture_context_link(
                 window: H,

@@ -240,19 +240,35 @@ pub unsafe fn inline_action_at(edit: H, point: Option<POINT>) -> Option<InlineTa
         None => selection[0] as isize,
     };
     let line = SendMessageW(edit, WM_USER + 54, 0, character); // EM_EXLINEFROMCHAR
-    inline_targets_on_line(edit, line)
-        .into_iter()
-        .find(|target| {
-            if let Some(point) = point {
-                let bounds = target.bounds(edit);
-                point.x >= bounds.left
+    if let Some(point) = point {
+        return inline_targets_with_bounds(edit, line)
+            .into_iter()
+            .find_map(|(target, bounds)| {
+                (point.x >= bounds.left
                     && point.x < bounds.right
                     && point.y >= bounds.top
-                    && point.y < bounds.bottom
-            } else {
-                (target.first as isize..target.last as isize).contains(&character)
-            }
-        })
+                    && point.y < bounds.bottom)
+                    .then_some(target)
+            });
+    }
+    inline_targets_on_line(edit, line)
+        .into_iter()
+        .find(|target| (target.first as isize..target.last as isize).contains(&character))
+}
+
+pub unsafe fn inline_targets_with_bounds(edit: H, line: isize) -> Vec<(InlineTarget, RECT)> {
+    let mut targets: Vec<_> = inline_targets_on_line(edit, line)
+        .into_iter()
+        .map(|target| (target, target.bounds(edit)))
+        .collect();
+    if let [(copy, left), (save, right)] = targets.as_mut_slice() {
+        if copy.is_code() && copy.copy && save.is_code() && !save.copy && left.top == right.top {
+            let center = left.left + (right.right - left.left) / 2;
+            left.right = center;
+            right.left = center;
+        }
+    }
+    targets
 }
 
 pub unsafe fn inline_targets_on_line(edit: H, line: isize) -> Vec<InlineTarget> {
@@ -337,7 +353,7 @@ impl InlineTarget {
             right.x
         };
         let height = (theme::font_sizes().0 as i32 + if self.code { 7 } else { 6 }) * dpi / 96;
-        let top = left.y + if self.code { 5 * dpi / 96 } else { 0 };
+        let top = left.y + if self.code { 9 * dpi / 96 } else { 0 };
         RECT {
             left: left.x - leading,
             top,
@@ -1095,7 +1111,7 @@ fn code_panel(
     let controls = width - 585;
     let _ = write!(
         out,
-        r"\trowd\trgaph180\clbrdrl\brdrnil\clbrdrr\brdrnil\clbrdrt\brdrnil\clbrdrb\brdrnil\clcbpat14\cellx{width}\pard\intbl\ql\sb125\sa200\tqr\tx{controls}\f3\fs{caption_size}\cf2\b "
+        r"\trowd\trgaph180\clbrdrl\brdrnil\clbrdrr\brdrnil\clbrdrt\brdrnil\clbrdrb\brdrnil\clcbpat14\cellx{width}\pard\intbl\ql\sb125\sa260\tqr\tx{controls}\f3\fs{caption_size}\cf2\b "
     );
     rich_text(out, &language.chars().take(28).collect::<String>());
     out.push_str(r"\f0\b0\tab ");
