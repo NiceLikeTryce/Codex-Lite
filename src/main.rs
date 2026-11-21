@@ -17,6 +17,7 @@ mod options;
 mod order;
 mod paths;
 mod personal;
+mod prediction;
 mod question_panel;
 mod questions;
 mod remote;
@@ -2047,6 +2048,7 @@ impl App {
             return;
         }
         let cleared_next = self.completed_chats.remove(&id);
+        unsafe { prediction::clear(self.input) };
         self.cancel_writer_retry();
         self.show_steer_feedback("");
         self.initial_list = false;
@@ -3253,6 +3255,7 @@ impl App {
         }
         match method {
             "turn/started" => {
+                unsafe { prediction::clear(self.input) };
                 self.live_turn = strv(&p["turn"], "id").into();
                 self.live_diff.clear();
                 self.history.begin_turn();
@@ -3292,6 +3295,13 @@ impl App {
                 if completed && self.start_follow_up(thread) {
                     self.rebuild_list();
                     return;
+                }
+                if completed
+                    && !self.extra.scheduled_window
+                    && self.extra.draft.items.is_empty()
+                    && self.queued_count() == 0
+                {
+                    unsafe { prediction::offer(self.input, &self.history) };
                 }
                 if std::mem::take(&mut self.resumed) {
                     self.req(
@@ -4359,6 +4369,9 @@ fn main() {
                         }
                     }),
                     SIDEBAR_SEARCH => set(m.hwnd, ""),
+                    INPUT_ID if prediction::suggestion(m.hwnd).is_some() => {
+                        prediction::clear(m.hwnd)
+                    }
                     _ => {
                         if APP.with(|slot| {
                             slot.borrow()
@@ -4421,6 +4434,24 @@ fn main() {
                 })
             {
                 PostMessageW(w, WM_COMMAND, SEND, 0);
+                continue;
+            }
+            if m.message == WM_KEYDOWN
+                && m.wParam == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB as usize
+                && GetKeyState(VK_SHIFT as i32) >= 0
+                && GetKeyState(VK_CONTROL as i32) >= 0
+                && GetKeyState(VK_MENU as i32) >= 0
+                && APP.with(|slot| {
+                    slot.borrow().as_ref().is_some_and(|app| {
+                        app.settings.is_none()
+                            && app.input == m.hwnd
+                            && app.extra.draft.items.is_empty()
+                            && !app.busy
+                            && !app.loading
+                    })
+                })
+                && prediction::accept(m.hwnd)
+            {
                 continue;
             }
             let page = APP.with(|slot| {

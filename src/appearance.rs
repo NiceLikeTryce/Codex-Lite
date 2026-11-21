@@ -804,6 +804,35 @@ unsafe fn draw_edit_hint(edit: H, dc: HDC, hint: &str) {
     SetBkMode(dc, TRANSPARENT as i32);
     let flags = if GetDlgCtrlID(edit) as usize == INPUT_ID {
         SendMessageW(edit, EM_GETRECT, 0, (&mut bounds as *mut RECT) as isize);
+        if let Some(suggestion) = prediction::suggestion(edit) {
+            let key = wide("Tab");
+            let mut metrics: SIZE = zeroed();
+            GetTextExtentPoint32W(dc, key.as_ptr(), 3, &mut metrics);
+            let mut badge = RECT {
+                left: bounds.right - metrics.cx - 12,
+                right: bounds.right,
+                top: bounds.top,
+                bottom: bounds.top + metrics.cy + 2,
+            };
+            round_fill(dc, badge, highlight_color(COMPOSER, 10));
+            DrawTextW(
+                dc,
+                key.as_ptr(),
+                -1,
+                &mut badge,
+                DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+            );
+            bounds.right = badge.left - 8;
+            DrawTextW(
+                dc,
+                wide(suggestion).as_ptr(),
+                -1,
+                &mut bounds,
+                DT_TOP | DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(dc, font);
+            return;
+        }
         DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX
     } else {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
@@ -895,6 +924,7 @@ unsafe extern "system" fn edit_hint_proc(
 ) -> isize {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     if message == WM_NCDESTROY {
+        prediction::clear(h);
         RemoveWindowSubclass(h, Some(edit_hint_proc), id);
         return DefSubclassProc(h, message, w, l);
     }
@@ -908,10 +938,13 @@ unsafe extern "system" fn edit_hint_proc(
     }
     let was_empty = matches!(
         message,
-        WM_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | EM_UNDO | EM_REPLACESEL
+        WM_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | EM_UNDO | EM_REPLACESEL | WM_SETTEXT
     )
     .then(|| GetWindowTextLengthW(h) == 0);
     let result = DefSubclassProc(h, message, w, l);
+    if field as usize == INPUT_ID && was_empty == Some(true) && GetWindowTextLengthW(h) != 0 {
+        prediction::clear(h);
+    }
     if was_empty.is_some_and(|empty| empty != (GetWindowTextLengthW(h) == 0)) {
         InvalidateRect(h, std::ptr::null(), 1);
     }
