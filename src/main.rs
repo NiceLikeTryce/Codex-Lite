@@ -1797,6 +1797,9 @@ impl App {
     fn controls(&mut self) {
         unsafe {
             self.resize_composer();
+            if !self.extra.draft.items.is_empty() {
+                prediction::clear(self.input);
+            }
         }
         self.refresh_sleep_policy();
         self.refresh_context();
@@ -3926,6 +3929,11 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                         frame::refresh(w);
                         app.render();
                         app.layout();
+                        if theme::client(|client| client.show_predictions) {
+                            app.offer_prediction();
+                        } else {
+                            prediction::forget(app.input);
+                        }
                         RedrawWindow(
                             pane,
                             std::ptr::null(),

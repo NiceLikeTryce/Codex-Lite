@@ -825,7 +825,7 @@ unsafe fn draw_edit_hint(edit: H, dc: HDC, hint: &str) {
             bounds.right = badge.left - 8;
             DrawTextW(
                 dc,
-                wide(suggestion).as_ptr(),
+                wide(&suggestion).as_ptr(),
                 -1,
                 &mut bounds,
                 DT_TOP | DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,

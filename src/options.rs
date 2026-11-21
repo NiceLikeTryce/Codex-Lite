@@ -65,6 +65,7 @@ const CODE_SIZE: i32 = 2253;
 const NOTIFICATIONS: i32 = 2254;
 const NOTIFICATION_SECTION: i32 = 2320;
 const POINTER_CURSORS: i32 = 2321;
+const SHOW_PREDICTIONS: i32 = 2341;
 const USAGE_AUTO: i32 = 2322;
 const ACCOUNT_PROFILE: i32 = 2323;
 const ACCOUNT_USAGE: i32 = 2324;
@@ -698,6 +699,7 @@ unsafe fn read_selections(h: H, s: &mut Settings) {
     s.client.notification_sound = theme::NotificationSound::from_index(read(NOTIFICATION_SOUND));
     s.client.close_to_tray = read(CLOSE_TO_TRAY) == 1;
     s.client.pointer_cursors = read(POINTER_CURSORS) == 1;
+    s.client.show_predictions = read(SHOW_PREDICTIONS) == 1;
     s.auto_usage = read(USAGE_AUTO) == 1;
     s.startup = (read(MODE).min(2)) as u32;
 }
@@ -729,6 +731,7 @@ unsafe fn sync(h: H, s: &Settings) {
         (NOTIFICATION_SOUND, s.client.notification_sound as usize),
         (CLOSE_TO_TRAY, s.client.close_to_tray as usize),
         (POINTER_CURSORS, s.client.pointer_cursors as usize),
+        (SHOW_PREDICTIONS, s.client.show_predictions as usize),
         (USAGE_AUTO, s.auto_usage as usize),
     ] {
         select_choice(h, id, selection);
@@ -1013,6 +1016,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             19,
         );
         button_at("Restart App", RESTART_BUTTON, 419, 379, 255, 24);
+        setting_choice(SHOW_PREDICTIONS, "Show predictions", 407, &["Off", "On"]);
 
         group.set(MODELS as isize);
         heading("Models");
