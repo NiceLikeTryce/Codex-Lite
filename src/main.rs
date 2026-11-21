@@ -11,6 +11,7 @@ mod footer;
 mod form;
 mod frame;
 mod images;
+mod instance;
 mod models;
 mod notifications;
 mod options;
@@ -3450,6 +3451,21 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
         return result;
     }
     match m {
+        instance::ACTIVATE => {
+            notifications::restore(w);
+            if a != 0 {
+                let needs_settings = APP.with(|state| {
+                    state
+                        .try_borrow()
+                        .is_ok_and(|slot| slot.as_ref().is_some_and(|app| app.settings.is_none()))
+                });
+                if needs_settings {
+                    PostMessageW(w, WM_COMMAND, OPTIONS, 0);
+                }
+                PostMessageW(w, options::SHOW_ACCOUNT_ANALYTICS, 0, 0);
+            }
+            0
+        }
         OUTPUT_SCROLLED => {
             APP.with(|state| {
                 if let Ok(state) = state.try_borrow() {
@@ -3892,7 +3908,7 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                         let face = draft.general.content_face.name();
                         notifications::sync_tray_icon(
                             w,
-                            !app.extra.scheduled_window && draft.client.close_to_tray,
+                            remote::host_window() && draft.client.close_to_tray,
                         );
                         if adopt {
                             app.set_folder(&workspace);
@@ -4125,7 +4141,10 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                         .is_some_and(|app| !app.extra.scheduled_window)
                 })
             });
-            if m == WM_CLOSE && theme::client(|settings| settings.close_to_tray) {
+            if m == WM_CLOSE
+                && remote::host_window()
+                && theme::client(|settings| settings.close_to_tray)
+            {
                 if interactive {
                     window_placement::save(w);
                 }
@@ -4203,6 +4222,28 @@ fn main() {
             );
             return;
         }
+        let minimized = std::env::args().any(|arg| arg == "--minimized");
+        let analytics = std::env::args().any(|arg| arg == "--account-analytics");
+        let primary = if remote::host_window() {
+            match instance::enter(minimized, analytics) {
+                Ok(Some(primary)) => Some(primary),
+                Ok(None) => return,
+                Err(error) => {
+                    MessageBoxW(
+                        0,
+                        wide(&format!(
+                            "Could not open the Codex Lite instance lock. {error}"
+                        ))
+                        .as_ptr(),
+                        wide("Cannot start Codex Lite").as_ptr(),
+                        MB_OK | MB_ICONERROR,
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         SetProcessDPIAware();
         let instance = GetModuleHandleW(std::ptr::null());
         let class = wide("CodexLiteWindow");
@@ -4231,6 +4272,9 @@ fn main() {
         );
         if w == 0 {
             return;
+        }
+        if let Some(primary) = &primary {
+            primary.publish(w);
         }
         // DWMWA_USE_IMMERSIVE_DARK_MODE only affects this application window.
         let dark: i32 = (!theme::is_light()) as i32;
@@ -4294,12 +4338,11 @@ fn main() {
         app.render();
         notifications::sync_tray_icon(
             w,
-            !app.extra.scheduled_window && theme::client(|settings| settings.close_to_tray),
+            primary.is_some() && theme::client(|settings| settings.close_to_tray),
         );
         let interactive = !app.extra.scheduled_window;
         APP.with(|a| *a.borrow_mut() = Some(app));
         SetTimer(w, 67, 300000, None);
-        let minimized = std::env::args().any(|arg| arg == "--minimized");
         let restart_placement = std::env::args()
             .skip_while(|arg| arg != "--restart-placement")
             .nth(1)
@@ -4309,7 +4352,7 @@ fn main() {
             window_placement::restore(w, minimized, restart_placement.as_ref()),
             interactive && !minimized,
         );
-        if std::env::args().any(|arg| arg == "--account-analytics") {
+        if analytics {
             PostMessageW(w, WM_COMMAND, OPTIONS, 0);
             PostMessageW(w, options::SHOW_ACCOUNT_ANALYTICS, 0, 0);
         }
@@ -4507,6 +4550,7 @@ fn main() {
                 None
             }
         });
+        drop(primary);
         if let Some(placement) = restart {
             if let Err(error) = std::env::current_exe().and_then(|exe| {
                 std::process::Command::new(exe)

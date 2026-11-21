@@ -18,5 +18,6 @@
 *.exe
 *.bak
 *.update-lock
+*.instance-lock
 *.locations.json
 *.tmp

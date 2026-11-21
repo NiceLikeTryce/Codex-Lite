@@ -16,7 +16,7 @@ pub const SSH: usize = 2277;
 pub const KEEP_AWAKE: usize = 2278;
 pub const QR: i32 = 2279;
 
-fn host_window() -> bool {
+pub(super) fn host_window() -> bool {
     static HOST: OnceLock<bool> = OnceLock::new();
     *HOST.get_or_init(|| {
         !cfg!(test) && !std::env::args_os().any(|arg| arg == "--thread" || arg == "--scheduled")

@@ -57,7 +57,7 @@ pub unsafe fn restore_tray_icon(w: H) {
     }
 }
 
-unsafe fn restore(w: H) {
+pub(super) unsafe fn restore(w: H) {
     ShowWindow(
         w,
         if IsIconic(w) != 0 {
