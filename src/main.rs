@@ -2176,14 +2176,27 @@ impl App {
         }
     }
     fn acknowledge_selected_row(&mut self, row: usize) {
-        if !self.extra.scheduled_window
-            && self
+        if self.extra.scheduled_window
+            || self
                 .rows
                 .get(row)
-                .is_some_and(|(id, _)| *id == self.selected)
-            && self.completed_chats.remove(&self.selected)
+                .is_none_or(|(id, _)| *id != self.selected)
         {
+            return;
+        }
+        if self.completed_chats.remove(&self.selected) {
             self.rebuild_list();
+        }
+        if self.settings.is_none() && !self.question_panel.visible() {
+            unsafe {
+                // ACK_COMPLETION is posted only after a mouse click on a chat row.
+                if GetFocus() == self.list {
+                    SetFocus(self.input);
+                    let end = GetWindowTextLengthW(self.input);
+                    SendMessageW(self.input, EM_SETSEL, end as usize, end as isize);
+                    SendMessageW(self.input, EM_SCROLLCARET, 0, 0);
+                }
+            }
         }
     }
     fn set_folder(&mut self, path: &str) {
@@ -4442,7 +4455,7 @@ fn main() {
                     }),
                     SIDEBAR_SEARCH => set(m.hwnd, ""),
                     INPUT_ID if prediction::suggestion(m.hwnd).is_some() => {
-                        prediction::clear(m.hwnd)
+                        prediction::dismiss(m.hwnd)
                     }
                     _ => {
                         if APP.with(|slot| {
@@ -5106,6 +5119,8 @@ mod tests {
                 ) >= 0
             );
             let click = (((item.top + item.bottom) / 2) as isize) << 16 | 5;
+            set(app.input, "Saved draft");
+            SetFocus(app.list);
             SendMessageW(app.list, WM_LBUTTONUP, 0, click);
             let mut message: MSG = zeroed();
             assert_ne!(
@@ -5120,6 +5135,8 @@ mod tests {
             );
             assert_eq!(message.wParam as H, app.list);
             app.acknowledge_selected_row(message.lParam as usize);
+            assert_eq!(GetFocus(), app.input);
+            assert_eq!(text(app.input), "Saved draft");
             assert!(!app.completed_chats.contains("First"));
             assert_eq!(app.selected, "First");
 

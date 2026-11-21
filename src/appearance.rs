@@ -943,7 +943,7 @@ unsafe extern "system" fn edit_hint_proc(
     .then(|| GetWindowTextLengthW(h) == 0);
     let result = DefSubclassProc(h, message, w, l);
     if field as usize == INPUT_ID && was_empty == Some(true) && GetWindowTextLengthW(h) != 0 {
-        prediction::clear(h);
+        prediction::dismiss(h);
     }
     if was_empty.is_some_and(|empty| empty != (GetWindowTextLengthW(h) == 0)) {
         InvalidateRect(h, std::ptr::null(), 1);
