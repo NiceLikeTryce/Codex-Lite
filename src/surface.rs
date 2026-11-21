@@ -39,7 +39,7 @@ thread_local! {
     static APPLYING_FRAME: Cell<bool> = const { Cell::new(false) };
     static PROMPT_ROWS: RefCell<Option<PromptRows>> = const { RefCell::new(None) };
     static PROMPT_HOVER: Cell<Option<(H, i32, i32)>> = const { Cell::new(None) };
-    static PROMPT_COPY_PRESSED: Cell<H> = const { Cell::new(0) };
+    static PROMPT_COPY_PRESSED: Cell<Option<(H, usize)>> = const { Cell::new(None) };
     static MARGIN_PRESSED: Cell<H> = const { Cell::new(0) };
 }
 
@@ -495,6 +495,10 @@ fn inside(rect: RECT, point: POINT) -> bool {
 }
 
 pub(super) unsafe fn copy_button(edit: H, point: POINT) -> Option<RECT> {
+    copy_target(edit, point).map(|(bounds, _)| bounds)
+}
+
+pub(super) unsafe fn copy_target(edit: H, point: POINT) -> Option<(RECT, usize)> {
     let mut client: RECT = zeroed();
     GetClientRect(edit, &mut client);
     let scroll = scroll_pos(edit).y;
@@ -502,30 +506,40 @@ pub(super) unsafe fn copy_button(edit: H, point: POINT) -> Option<RECT> {
         let rows = rows.borrow();
         let rows = rows.as_ref().filter(|rows| rows.edit == edit)?;
         let offset = scroll - rows.scroll_y;
-        let row = rows.bounds.iter().copied().find_map(|mut row| {
+        let (row, button) = rows.bounds.iter().copied().find_map(|mut row| {
             row.top -= offset;
             row.bottom -= offset;
-            (row.bottom < client.bottom && inside(row, point)).then_some(row)
+            let right = row.right - document::PROMPT_COPY_INSET;
+            let top = row.bottom + document::PROMPT_COPY_GAP;
+            let button = RECT {
+                left: right - document::PROMPT_COPY_WIDTH,
+                right,
+                top,
+                bottom: top + document::PROMPT_COPY_HEIGHT,
+            };
+            // Keep the button visible across the gap below its bubble.
+            let bridge = RECT {
+                top: row.bottom,
+                ..button
+            };
+            (button.bottom <= client.bottom && (inside(row, point) || inside(bridge, point)))
+                .then_some((row, button))
         })?;
+        let anchor = POINT {
+            x: row.left + document::PROMPT_CONTENT_INSET,
+            y: ((row.top + row.bottom) / 2).max(client.top),
+        };
+        let index = document::prompt_at(edit, anchor)?;
         if PROMPT_IMAGES.with(|images| {
             let images = images.borrow();
             images
                 .as_ref()
-                .filter(|images| images.edit == edit && !images.without_copy.is_empty())
-                .is_some_and(|images| {
-                    document::prompt_at(edit, point)
-                        .is_some_and(|index| images.without_copy.contains(&index))
-                })
+                .filter(|images| images.edit == edit)
+                .is_some_and(|images| images.without_copy.contains(&index))
         }) {
             return None;
         }
-        let right = row.right - document::PROMPT_COPY_INSET;
-        Some(RECT {
-            left: right - document::PROMPT_COPY_WIDTH,
-            right,
-            top: row.bottom - document::PROMPT_BOTTOM_PADDING,
-            bottom: row.bottom - 2,
-        })
+        Some((button, index))
     })
 }
 
@@ -1048,7 +1062,7 @@ unsafe extern "system" fn edit_proc(
         stop_motion(h);
         stop_autoscroll(h);
         PROMPT_HOVER.set(None);
-        PROMPT_COPY_PRESSED.set(0);
+        PROMPT_COPY_PRESSED.set(None);
         if MARGIN_PRESSED.get() == h {
             MARGIN_PRESSED.set(0);
         }
@@ -1061,8 +1075,8 @@ unsafe extern "system" fn edit_proc(
     if m == WM_MOUSELEAVE || (m == WM_SHOWWINDOW && w == 0) {
         prompt_hover(h, overlay, None);
     }
-    if m == WM_CAPTURECHANGED && PROMPT_COPY_PRESSED.get() == h {
-        PROMPT_COPY_PRESSED.set(0);
+    if m == WM_CAPTURECHANGED && PROMPT_COPY_PRESSED.get().is_some_and(|(edit, _)| edit == h) {
+        PROMPT_COPY_PRESSED.set(None);
     }
     if matches!(m, WM_CAPTURECHANGED | WM_CANCELMODE) && MARGIN_PRESSED.get() == h {
         MARGIN_PRESSED.set(0);
@@ -1085,21 +1099,25 @@ unsafe extern "system" fn edit_proc(
             x: l as i16 as i32,
             y: (l >> 16) as i16 as i32,
         };
-        let hit = copy_button(h, point).is_some_and(|button| inside(button, point));
-        if m == WM_LBUTTONDOWN && hit && PROMPT_HOVER.get().is_some_and(|(edit, ..)| edit == h) {
-            PROMPT_COPY_PRESSED.set(h);
-            SetCapture(h);
-            return 0;
+        let hit = copy_target(h, point)
+            .filter(|(button, _)| inside(*button, point))
+            .map(|(_, index)| index);
+        if m == WM_LBUTTONDOWN && PROMPT_HOVER.get().is_some_and(|(edit, ..)| edit == h) {
+            if let Some(index) = hit {
+                PROMPT_COPY_PRESSED.set(Some((h, index)));
+                SetCapture(h);
+                return 0;
+            }
         }
-        if m == WM_LBUTTONUP && PROMPT_COPY_PRESSED.get() == h {
-            PROMPT_COPY_PRESSED.set(0);
-            ReleaseCapture();
-            if hit {
-                if let Some(index) = document::prompt_at(h, point) {
+        if m == WM_LBUTTONUP {
+            if let Some((_, index)) = PROMPT_COPY_PRESSED.get().filter(|(edit, _)| *edit == h) {
+                PROMPT_COPY_PRESSED.set(None);
+                ReleaseCapture();
+                if hit == Some(index) {
                     SendMessageW(GetParent(h), COPY_PROMPT_AT, index, h);
                 }
+                return 0;
             }
-            return 0;
         }
     }
     if matches!(m, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {

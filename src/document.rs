@@ -1305,7 +1305,9 @@ fn question_card(
 }
 pub(super) const PROMPT_BOTTOM_PADDING: i32 = 16;
 pub(super) const PROMPT_CONTENT_INSET: i32 = 15;
-pub(super) const PROMPT_COPY_WIDTH: i32 = 24;
+pub(super) const PROMPT_COPY_WIDTH: i32 = 32;
+pub(super) const PROMPT_COPY_HEIGHT: i32 = 26;
+pub(super) const PROMPT_COPY_GAP: i32 = 3;
 pub(super) const PROMPT_COPY_INSET: i32 = 6;
 pub(super) const PROMPT_IMAGE_TOP: i32 = 8;
 pub(super) const PROMPT_IMAGE_BOTTOM: i32 = 8;
@@ -1462,6 +1464,8 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
     let mut prompt_index = 0;
     let mut rendered_pictures = Vec::new();
     let mut prompts_without_copy = Vec::new();
+    let copy_space = twips(PROMPT_COPY_GAP + PROMPT_COPY_HEIGHT + 4);
+    let mut previous_has_copy = false;
     for (i, (id, speaker, body)) in history
         .messages
         .iter()
@@ -1477,8 +1481,14 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
             } else {
                 28
             };
-            let _ = write!(out, r"\pard\ql\fs{gap}\par ");
+            if previous_has_copy {
+                let space = copy_space.max(gap * 10);
+                let _ = write!(out, r"\pard\ql\sl-{space}\slmult0\fs2\par\pard ");
+            } else {
+                let _ = write!(out, r"\pard\ql\fs{gap}\par ");
+            }
         }
+        previous_has_copy = false;
         if speaker == "You" {
             let body = body.trim_end_matches(['\r', '\n', '\t', ' ']);
             let pictures = history
@@ -1487,16 +1497,16 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let image_only = body.is_empty() && !pictures.is_empty();
-            if image_only
-                || Parser::new(body).any(|event| matches!(event, Event::Start(Tag::CodeBlock(_))))
-            {
+            previous_has_copy = !body.is_empty()
+                && !Parser::new(body).any(|event| matches!(event, Event::Start(Tag::CodeBlock(_))));
+            if !previous_has_copy {
                 prompts_without_copy.push(prompt_index);
             }
             let bottom_padding = twips(if image_only { 8 } else { PROMPT_BOTTOM_PADDING });
             let image_width = |picture: &Option<std::rc::Rc<images::Thumbnail>>| {
                 picture.as_ref().map_or(125, |picture| picture.width)
             };
-            let min_width = (PROMPT_COPY_WIDTH + 2 * PROMPT_COPY_INSET).min(width);
+            let min_width = (2 * horizontal_padding + 4).min(width);
             let max_width = (width * 2 / 3).max(min_width);
             let text_width = if dc == 0 {
                 max_width
@@ -1609,6 +1619,9 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
             );
             question_card(&mut out, &mut actions, history, id, content);
         }
+    }
+    if previous_has_copy {
+        let _ = write!(out, r"\pard\ql\sl-{copy_space}\slmult0\fs2\par\pard ");
     }
     if previous != 0 {
         SelectObject(dc, previous);

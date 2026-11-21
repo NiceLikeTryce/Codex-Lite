@@ -5886,8 +5886,36 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                     x: (copy.left + copy.right) / 2,
                     y: (copy.top + copy.bottom) / 2,
                 };
-                assert_eq!(document::prompt_at(edit, click), Some(0));
+                assert_eq!(
+                    surface::copy_target(edit, click).map(|(_, index)| index),
+                    Some(0)
+                );
+                let bridge = POINT {
+                    x: click.x,
+                    y: copy.top - 1,
+                };
+                assert!(surface::copy_button(edit, bridge).is_some());
+                assert_ne!(
+                    GetPixel(memory, bridge.x, bridge.y),
+                    theme::color(appearance::COMPOSER)
+                );
+                assert_eq!((copy.right - copy.left, copy.bottom - copy.top), (32, 26));
             }
+            app.history
+                .update("after", "Codex", "Following reply.", false);
+            app.dirty = true;
+            app.render();
+            SendMessageW(edit, WM_PRINTCLIENT, memory as usize, PRF_CLIENT as isize);
+            let prompt = transcript_position(edit, "Z9");
+            let copy = surface::copy_button(
+                edit,
+                POINT {
+                    x: prompt.x + 1,
+                    y: prompt.y + 3,
+                },
+            )
+            .unwrap();
+            assert!(copy.bottom <= transcript_position(edit, "Following reply.").y);
             app.history
                 .update("short", "You", "~~~rust\nlet sample = 42;\n~~~", false);
             app.dirty = true;
