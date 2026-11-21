@@ -1,6 +1,13 @@
 //! Local Windows spell checking for native multiline editors.
 use super::*;
-use std::{cell::OnceCell, ops::Range};
+use std::{
+    cell::OnceCell,
+    ops::Range,
+    sync::{
+        mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError},
+        OnceLock,
+    },
+};
 use windows::{
     core::{w, PCWSTR, PWSTR},
     Win32::{
@@ -17,12 +24,39 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 
 const SUBCLASS: usize = 147;
 const CHECK_TIMER: usize = 0x5350;
+const CHECK_RESULT_TIMER: usize = 0x5351;
 const MAX_CHECK_UNITS: usize = 12_000;
 
 #[derive(Clone)]
 struct Mark {
     range: Range<usize>,
     word: String,
+}
+
+struct CheckJob {
+    data: Vec<u16>,
+    offset: usize,
+    reply: Sender<Vec<Mark>>,
+}
+
+static WORKER: OnceLock<Option<SyncSender<CheckJob>>> = OnceLock::new();
+
+fn worker() -> Option<&'static SyncSender<CheckJob>> {
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<CheckJob>(1);
+            std::thread::Builder::new()
+                .name("codex-lite-spelling".into())
+                .spawn(move || {
+                    for job in rx {
+                        let marks = unsafe { check(&job.data, job.offset) };
+                        let _ = job.reply.send(marks);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
 }
 
 struct Engine {
@@ -62,6 +96,7 @@ impl Drop for Engine {
 thread_local! {
     static ENGINE: OnceCell<Engine> = const { OnceCell::new() };
     static MARKS: RefCell<HashMap<H, Vec<Mark>>> = RefCell::new(HashMap::new());
+    static PENDING: RefCell<HashMap<H, Receiver<Vec<Mark>>>> = RefCell::new(HashMap::new());
 }
 
 pub unsafe fn install(edit: H) {
@@ -165,11 +200,43 @@ unsafe fn refresh(edit: H) {
     let end = SendMessageW(edit, EM_LINEINDEX, lines as usize + visible, 0);
     let data = edit_text(edit);
     let end = (if end < 0 { data.len() } else { end as usize }).min(start + MAX_CHECK_UNITS);
-    let marks = data
-        .get(start..end)
-        .map_or_else(Vec::new, |visible| check(visible, start));
-    MARKS.with(|map| map.borrow_mut().insert(edit, marks));
-    InvalidateRect(edit, std::ptr::null(), 0);
+    let Some(visible) = data.get(start..end).filter(|slice| !slice.is_empty()) else {
+        MARKS.with(|map| map.borrow_mut().remove(&edit));
+        return;
+    };
+    let Some(worker) = worker() else { return };
+    let (reply, result) = mpsc::channel();
+    match worker.try_send(CheckJob {
+        data: visible.to_vec(),
+        offset: start,
+        reply,
+    }) {
+        Ok(()) => {
+            PENDING.with(|pending| pending.borrow_mut().insert(edit, result));
+            SetTimer(edit, CHECK_RESULT_TIMER, 65, None);
+        }
+        Err(TrySendError::Full(_)) => {
+            SetTimer(edit, CHECK_TIMER, 180, None);
+        }
+        Err(TrySendError::Disconnected(_)) => {}
+    }
+}
+
+unsafe fn cancel_check(edit: H) {
+    KillTimer(edit, CHECK_RESULT_TIMER);
+    PENDING.with(|pending| pending.borrow_mut().remove(&edit));
+}
+
+unsafe fn receive_check(edit: H) {
+    let result = PENDING.with(|pending| pending.borrow().get(&edit).map(Receiver::try_recv));
+    if matches!(result, Some(Err(TryRecvError::Empty))) {
+        return;
+    }
+    cancel_check(edit);
+    if let Some(Ok(marks)) = result {
+        MARKS.with(|map| map.borrow_mut().insert(edit, marks));
+        InvalidateRect(edit, std::ptr::null(), 0);
+    }
 }
 
 unsafe fn word_bounds(edit: H, dc: HDC, mark: &Mark, height: i32) -> Option<RECT> {
@@ -333,12 +400,17 @@ unsafe extern "system" fn procedure(
     match message {
         WM_NCDESTROY => {
             KillTimer(edit, CHECK_TIMER);
+            cancel_check(edit);
             MARKS.with(|map| map.borrow_mut().remove(&edit));
             RemoveWindowSubclass(edit, Some(procedure), id);
         }
         WM_TIMER if w == CHECK_TIMER => {
             KillTimer(edit, CHECK_TIMER);
             refresh(edit);
+            return 0;
+        }
+        WM_TIMER if w == CHECK_RESULT_TIMER => {
+            receive_check(edit);
             return 0;
         }
         WM_CONTEXTMENU => {
@@ -351,6 +423,7 @@ unsafe extern "system" fn procedure(
     let result = DefSubclassProc(edit, message, w, l);
     match message {
         WM_SETTEXT | WM_CHAR | EM_REPLACESEL | WM_CUT | WM_CLEAR | WM_UNDO | EM_UNDO => {
+            cancel_check(edit);
             MARKS.with(|map| map.borrow_mut().remove(&edit));
             SetTimer(edit, CHECK_TIMER, 310, None);
         }

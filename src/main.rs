@@ -1019,6 +1019,7 @@ impl App {
     }
     fn info(&self, s: &str) {
         let progress = match s {
+            "Sending…" => Some("Sending"),
             "Working…" => Some("Working"),
             "Thinking…" => Some("Thinking"),
             "Compacting…" => Some("Compacting"),
@@ -2351,15 +2352,20 @@ impl App {
             if let Some(profile) = self.requested_permissions() {
                 params["permissions"] = json!(profile);
             }
+            self.info("Sending…");
             self.req(Pending::Start, "thread/start", params);
         } else if !self.resumed {
-            let mut params = json!({"threadId":self.selected,"cwd":self.workspace});
+            // The composer already loaded the recent transcript. Resuming
+            // only needs metadata and live turn state to submit the draft.
+            let mut params =
+                json!({"threadId":self.selected,"cwd":self.workspace,"excludeTurns":true});
             if Choice::workspace(&self.selected).is_some() {
                 params["runtimeWorkspaceRoots"] = json!([self.workspace]);
             }
             if let Some(profile) = self.requested_permissions() {
                 params["permissions"] = json!(profile);
             }
+            self.info("Sending…");
             self.req(Pending::Resume, "thread/resume", params);
         } else {
             self.start_turn();
@@ -3066,7 +3072,9 @@ impl App {
                     effort: strv(v, "reasoningEffort").into(),
                 };
                 self.sync_pickers();
-                if entries(&t["turns"]).any(|turn| strv(turn, "status") == "inProgress") {
+                if t["status"]["type"] == "active"
+                    || entries(&t["turns"]).any(|turn| strv(turn, "status") == "inProgress")
+                {
                     self.busy = false;
                     self.resumed = false;
                     if self.extra.scheduled_window {
@@ -3078,7 +3086,7 @@ impl App {
                     );
                     return;
                 }
-                if !t["turns"].is_null() {
+                if matches!(p, Pending::Start) && !t["turns"].is_null() {
                     self.history = History::load(t);
                     self.dirty = true;
                 }
@@ -4531,6 +4539,46 @@ mod tests {
             GetModuleHandleW(std::ptr::null()),
             std::ptr::null(),
         )
+    }
+
+    #[test]
+    fn send_shows_progress_before_resume_and_preserves_loaded_history() {
+        unsafe {
+            let window = make_resume_test_window();
+            let mut app = App::new(window, Server::launch(0).unwrap());
+            app.online = true;
+            app.selected = "send-test-chat".into();
+            app.history
+                .update("earlier", "Codex", "Keep the loaded reply.", false);
+            set(app.input, "Check the next item.");
+
+            app.send();
+            assert!(app.busy);
+            assert!(text(app.status).starts_with("Sending"));
+            assert_eq!(text(app.input), "Check the next item.");
+            let resume = app.seq;
+            assert!(matches!(app.pending.get(&resume), Some(Pending::Resume)));
+            app.response(
+                resume,
+                &json!({"result":{"thread":{
+                    "id":"send-test-chat","status":{"type":"active"},"turns":[]
+                }}}),
+            );
+            assert!(!app.busy);
+            assert_eq!(text(app.input), "Check the next item.");
+            assert!(!app.pending.values().any(|p| matches!(p, Pending::Send)));
+
+            app.send();
+            app.response(
+                app.seq,
+                &json!({"result":{"thread":{
+                    "id":"send-test-chat","status":{"type":"idle"},"turns":[]
+                }}}),
+            );
+            assert!(matches!(app.pending.get(&app.seq), Some(Pending::Send)));
+            assert_eq!(app.history.messages[0].2, "Keep the loaded reply.");
+            DestroyWindow(window);
+        }
     }
 
     #[test]
