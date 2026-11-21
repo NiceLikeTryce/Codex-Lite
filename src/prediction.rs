@@ -1,12 +1,18 @@
 use super::*;
 use std::cell::RefCell;
 
+struct Prediction {
+    edit: H,
+    reply_id: String,
+    text: Option<&'static str>,
+}
+
 thread_local! {
-    static DRAFT: RefCell<Option<(H, &'static str)>> = const { RefCell::new(None) };
+    static DRAFT: RefCell<Option<Prediction>> = const { RefCell::new(None) };
 }
 
 fn follow_up(prompt: &str, reply: &str) -> Option<&'static str> {
-    if reply.trim().chars().count() < 45 {
+    if reply.trim().is_empty() {
         return None;
     }
     let reply = reply.to_ascii_lowercase();
@@ -31,21 +37,36 @@ fn follow_up(prompt: &str, reply: &str) -> Option<&'static str> {
 }
 
 pub unsafe fn offer(edit: H, history: &History) {
-    if GetWindowTextLengthW(edit) != 0 {
+    if !history.latest_turn_completed || GetWindowTextLengthW(edit) != 0 {
+        clear(edit);
         return;
     }
     let mut messages = history.messages.iter().rev();
-    let Some((_, speaker, reply)) = messages.next() else {
+    let Some((id, speaker, reply)) = messages.find(|(_, speaker, body)| {
+        speaker == "You" || (speaker == "Codex" && !body.trim().is_empty())
+    }) else {
         return;
     };
-    if speaker != "Codex" {
+    if speaker != "Codex"
+        || history.has_open_questions(id)
+        || DRAFT.with(|draft| {
+            draft
+                .borrow()
+                .as_ref()
+                .is_some_and(|previous| previous.edit == edit && previous.reply_id == *id)
+        })
+    {
         return;
     }
     let prompt = messages
         .find(|(_, speaker, _)| speaker == "You")
         .map_or("", |(_, _, prompt)| prompt);
     if let Some(next) = follow_up(prompt, reply) {
-        DRAFT.set(Some((edit, next)));
+        DRAFT.set(Some(Prediction {
+            edit,
+            reply_id: id.clone(),
+            text: Some(next),
+        }));
         InvalidateRect(edit, std::ptr::null(), 1);
     }
 }
@@ -54,15 +75,32 @@ pub fn suggestion(edit: H) -> Option<&'static str> {
     DRAFT.with(|draft| {
         draft
             .borrow()
-            .filter(|(owner, _)| *owner == edit)
-            .map(|(_, text)| text)
+            .as_ref()
+            .filter(|prediction| prediction.edit == edit)
+            .and_then(|prediction| prediction.text)
     })
 }
 
 pub unsafe fn clear(edit: H) {
     if suggestion(edit).is_some() {
-        DRAFT.set(None);
+        DRAFT.with(|draft| {
+            if let Some(prediction) = draft.borrow_mut().as_mut() {
+                prediction.text = None;
+            }
+        });
         InvalidateRect(edit, std::ptr::null(), 1);
+    }
+}
+
+pub unsafe fn forget(edit: H) {
+    clear(edit);
+    if DRAFT.with(|draft| {
+        draft
+            .borrow()
+            .as_ref()
+            .is_some_and(|prediction| prediction.edit == edit)
+    }) {
+        DRAFT.set(None);
     }
 }
 
@@ -84,11 +122,11 @@ pub unsafe fn accept(edit: H) -> bool {
 #[test]
 fn prediction_stays_out_of_the_draft_until_accepted() {
     unsafe {
-        let edit = CreateWindowExW(
+        let parent = CreateWindowExW(
             0,
-            wide("EDIT").as_ptr(),
+            wide("STATIC").as_ptr(),
             std::ptr::null(),
-            WS_POPUP | ES_MULTILINE as u32,
+            WS_POPUP,
             0,
             0,
             450,
@@ -98,26 +136,47 @@ fn prediction_stays_out_of_the_draft_until_accepted() {
             GetModuleHandleW(std::ptr::null()),
             std::ptr::null(),
         );
-        assert_ne!(edit, 0);
-        let mut history = History::default();
-        history.update("request", "You", "Compare two approaches.", false);
-        history.update(
-            "reply",
-            "Codex",
-            "The first design favors simplicity. The second one improves flexibility.",
-            false,
+        let edit = control(
+            parent,
+            "EDIT",
+            "",
+            ES_MULTILINE as u32,
+            INPUT_ID,
+            GetStockObject(DEFAULT_GUI_FONT),
         );
+        assert_ne!(edit, 0);
+        MoveWindow(edit, 0, 0, 430, 105, 0);
+        appearance::install_composer_hint(edit);
+        appearance::format_composer(edit);
+        let mut history = History::load(&json!({"turns":[{"status":"completed","items":[
+            {"type":"userMessage","id":"request","content":[{"type":"text","text":"Compare two approaches."}]},
+            {"type":"agentMessage","id":"reply","phase":"final_answer","text":"Use the first design."}
+        ]}]}));
+        history.update("activity", "", "", false);
         offer(edit, &history);
         assert_eq!(text(edit), "");
         assert_eq!(
             suggestion(edit),
             Some("Summarize the main trade-offs in a table.")
         );
+        let screen = GetDC(edit);
+        let memory = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, 430, 105);
+        let previous = SelectObject(memory, bitmap);
+        SendMessageW(edit, WM_PRINTCLIENT, memory as usize, PRF_CLIENT as isize);
+        let badge = appearance::highlight_color(appearance::COMPOSER, 10);
+        assert!((0..35).any(|y| (370..430).any(|x| GetPixel(memory, x, y) == badge)));
+        SelectObject(memory, previous);
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+        ReleaseDC(edit, screen);
         assert!(accept(edit));
         assert_eq!(text(edit), "Summarize the main trade-offs in a table.");
         assert!(!accept(edit));
+        set(edit, "");
         offer(edit, &history);
         assert!(suggestion(edit).is_none());
-        DestroyWindow(edit);
+        forget(edit);
+        DestroyWindow(parent);
     }
 }

@@ -194,6 +194,7 @@ impl ActivityItem {
 #[derive(Default)]
 struct History {
     messages: Vec<(String, String, String)>,
+    latest_turn_completed: bool,
     patches: Vec<(String, String)>,
     shown: usize,
     work: HashMap<String, WorkSummary>,
@@ -296,6 +297,7 @@ impl History {
         }
     }
     fn begin_turn(&mut self) {
+        self.latest_turn_completed = false;
         self.current_work.clear();
         self.turn_started = Some(std::time::Instant::now());
         self.compacting = false;
@@ -315,6 +317,7 @@ impl History {
         }
     }
     fn complete_turn(&mut self, turn: &Value) {
+        self.latest_turn_completed = strv(turn, "status") == "completed";
         self.compacting = false;
         let mut items: Vec<_> = entries(&turn["items"])
             .filter_map(ActivityItem::read)
@@ -389,6 +392,7 @@ impl History {
             ..Default::default()
         };
         for turn in turns {
+            h.latest_turn_completed = false;
             for item in entries(&turn["items"]) {
                 h.item(item)
             }
@@ -1918,6 +1922,21 @@ impl App {
             if self.extra.scheduled_window && !self.busy {
                 self.finish_scheduled_run("Could not start this task");
             }
+        } else {
+            self.offer_prediction();
+        }
+    }
+
+    fn offer_prediction(&self) {
+        if !self.selected.is_empty()
+            && !self.busy
+            && !self.loading
+            && !self.extra.scheduled_window
+            && self.extra.draft.items.is_empty()
+            && self.queued_count() == 0
+            && !self.question_panel.visible()
+        {
+            unsafe { prediction::offer(self.input, &self.history) };
         }
     }
 
@@ -2048,7 +2067,7 @@ impl App {
             return;
         }
         let cleared_next = self.completed_chats.remove(&id);
-        unsafe { prediction::clear(self.input) };
+        unsafe { prediction::forget(self.input) };
         self.cancel_writer_retry();
         self.show_steer_feedback("");
         self.initial_list = false;
@@ -3296,13 +3315,7 @@ impl App {
                     self.rebuild_list();
                     return;
                 }
-                if completed
-                    && !self.extra.scheduled_window
-                    && self.extra.draft.items.is_empty()
-                    && self.queued_count() == 0
-                {
-                    unsafe { prediction::offer(self.input, &self.history) };
-                }
+                self.offer_prediction();
                 if std::mem::take(&mut self.resumed) {
                     self.req(
                         Pending::Release,

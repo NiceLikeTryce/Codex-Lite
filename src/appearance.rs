@@ -924,7 +924,7 @@ unsafe extern "system" fn edit_hint_proc(
 ) -> isize {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     if message == WM_NCDESTROY {
-        prediction::clear(h);
+        prediction::forget(h);
         RemoveWindowSubclass(h, Some(edit_hint_proc), id);
         return DefSubclassProc(h, message, w, l);
     }
