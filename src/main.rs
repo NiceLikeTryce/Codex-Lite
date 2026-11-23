@@ -3631,15 +3631,30 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
             0
         }
         TRANSCRIPT_ACTION => {
+            let pending = APP.with(|state| {
+                state
+                    .try_borrow_mut()
+                    .ok()?
+                    .as_mut()?
+                    .deferred_transcript_action
+                    .take()
+            });
+            let Some((action, menu)) = pending else {
+                return 0;
+            };
+            if let (document::Action::OpenLink(url), None) = (&action, menu) {
+                // The modal loop can dispatch chat events. Keep APP unborrowed while it is open.
+                if !document::web_url(url) || !form::confirm_link(w, url) {
+                    return 0;
+                }
+            }
             APP.with(|state| {
                 if let Ok(mut state) = state.try_borrow_mut() {
                     if let Some(app) = state.as_mut() {
-                        if let Some((action, menu)) = app.deferred_transcript_action.take() {
-                            if let Some(point) = menu {
-                                app.document_context_menu(action, point);
-                            } else {
-                                app.use_document_action(action);
-                            }
+                        if let Some(point) = menu {
+                            app.document_context_menu(action, point);
+                        } else {
+                            app.use_document_action(action);
                         }
                     }
                 }
@@ -5837,6 +5852,9 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 let coords = (point.x + 1) as isize | (((point.y + 4) as isize) << 16);
                 SendMessageW(app.output, WM_RBUTTONDOWN, 2, coords);
                 SendMessageW(app.output, WM_RBUTTONUP, 0, coords);
+                assert_eq!(context_action.take(), Some(action));
+                SendMessageW(app.output, WM_LBUTTONDOWN, 1, coords);
+                SendMessageW(app.output, WM_LBUTTONUP, 0, coords);
                 assert_eq!(context_action.take(), Some(action));
             }
             for &(action, button) in &buttons {

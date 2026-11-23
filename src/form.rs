@@ -241,23 +241,51 @@ pub fn confirm(owner: H, description: &str, action: &str) -> bool {
 }
 
 pub fn confirm_with_title(owner: H, title: &str, description: &str, action: &str) -> bool {
-    let content = (title, description, action);
-    unsafe {
-        DialogBoxIndirectParamW(
-            GetModuleHandleW(std::ptr::null()),
-            options::TEMPLATE.as_ptr().cast(),
-            owner,
-            Some(confirm_dialog),
-            &content as *const (&str, &str, &str) as isize,
-        ) == IDYES as isize
+    Confirmation {
+        title,
+        description,
+        action,
+        url: None,
+    }
+    .show(owner)
+}
+
+pub fn confirm_link(owner: H, url: &str) -> bool {
+    Confirmation {
+        title: "Open link",
+        description: "Are you sure you want to open this link?",
+        action: "Yes",
+        url: Some(url),
+    }
+    .show(owner)
+}
+
+struct Confirmation<'a> {
+    title: &'a str,
+    description: &'a str,
+    action: &'a str,
+    url: Option<&'a str>,
+}
+
+impl Confirmation<'_> {
+    fn show(&self, owner: H) -> bool {
+        unsafe {
+            DialogBoxIndirectParamW(
+                GetModuleHandleW(std::ptr::null()),
+                options::TEMPLATE.as_ptr().cast(),
+                owner,
+                Some(confirm_dialog),
+                self as *const Self as isize,
+            ) == IDYES as isize
+        }
     }
 }
 
 unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize) -> isize {
     match message {
         WM_INITDIALOG => {
-            let (title, description, action) = *(l as *const (&str, &str, &str));
-            set(h, title);
+            let content = &*(l as *const Confirmation<'_>);
+            set(h, content.title);
             let dark = (!theme::is_light()) as i32;
             windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
                 h,
@@ -272,9 +300,34 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
             } else {
                 font
             };
-            let label = control(h, "STATIC", description, 0x0080, 0, font);
-            MoveWindow(label, 22, 21, 380, 55, 1);
-            for (caption, id, x) in [("Cancel", IDCANCEL, 200), (action, IDYES, 307)] {
+            let label = control(
+                h,
+                "STATIC",
+                content.description,
+                options::SS_NOPREFIX,
+                0,
+                font,
+            );
+            let (width, height, buttons_y, cancel) = if let Some(url) = content.url {
+                MoveWindow(label, 22, 17, 466, 32, 1);
+                let field = control(
+                    h,
+                    "EDIT",
+                    url,
+                    WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+                    FIRST_INPUT as usize,
+                    font,
+                );
+                MoveWindow(field, 22, 54, 458, 90, 1);
+                (510, 239, 157, "No")
+            } else {
+                MoveWindow(label, 22, 21, 380, 55, 1);
+                (430, 168, 84, "Cancel")
+            };
+            for (caption, id, x) in [
+                (cancel, IDCANCEL, width - 230),
+                (content.action, IDYES, width - 123),
+            ] {
                 let button = control(
                     h,
                     "BUTTON",
@@ -283,14 +336,14 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
                     id as usize,
                     font,
                 );
-                MoveWindow(button, x, 84, 94, 33, 1);
+                MoveWindow(button, x, buttons_y, 94, 33, 1);
                 appearance::install_hover(button);
             }
             let mut parent: RECT = zeroed();
             GetWindowRect(GetParent(h), &mut parent);
-            let left = parent.left + ((parent.right - parent.left - 430) / 2).max(0);
-            let top = parent.top + ((parent.bottom - parent.top - 168) / 2).max(0);
-            SetWindowPos(h, 0, left, top, 430, 168, SWP_NOZORDER);
+            let left = parent.left + ((parent.right - parent.left - width) / 2).max(0);
+            let top = parent.top + ((parent.bottom - parent.top - height) / 2).max(0);
+            SetWindowPos(h, 0, left, top, width, height, SWP_NOZORDER);
             SendMessageW(h, DM_SETDEFID, IDCANCEL as usize, 0);
             SetFocus(GetDlgItem(h, IDCANCEL));
             0
@@ -345,6 +398,46 @@ fn show_form(
         );
     }
     form.result
+}
+
+#[cfg(test)]
+#[test]
+fn link_confirmation_preserves_the_destination_and_requires_yes() {
+    thread_local! {
+        static PROBE: RefCell<(i32, String, bool)> = RefCell::new((0, String::new(), false));
+    }
+    unsafe extern "system" fn answer(_: H, _: u32, timer: usize, _: u32) {
+        KillTimer(0, timer);
+        let window = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow();
+        let field = GetDlgItem(window, FIRST_INPUT);
+        let no = GetDlgItem(window, IDCANCEL);
+        let yes = GetDlgItem(window, IDYES);
+        let btn = PROBE.with(|probe| {
+            let mut probe = probe.borrow_mut();
+            probe.2 = text(window) == "Open link"
+                && text(field) == probe.1
+                && text(no) == "No"
+                && text(yes) == "Yes"
+                && GetFocus() == no
+                && GetWindowLongPtrW(field, GWL_STYLE) & ES_READONLY as isize != 0;
+            probe.0
+        });
+        if btn == 0 {
+            SendMessageW(window, WM_CLOSE, 0, 0);
+        } else {
+            SendMessageW(GetDlgItem(window, btn), BM_CLICK, 0, 0);
+        }
+    }
+    let url = format!(
+        "https://example.org/search?q={}&lang=en%2DUS#É",
+        "word".repeat(300)
+    );
+    for answer_id in [IDCANCEL, IDYES, 0] {
+        PROBE.with(|p| p.replace((answer_id, url.clone(), false)));
+        assert_ne!(unsafe { SetTimer(0, 0, 80, Some(answer)) }, 0);
+        assert_eq!(confirm_link(0, &url), answer_id == IDYES);
+        assert!(PROBE.with(|p| p.borrow().2));
+    }
 }
 
 #[cfg(test)]

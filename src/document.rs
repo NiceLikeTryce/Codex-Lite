@@ -185,14 +185,15 @@ pub unsafe fn clicked_action(edit: H, link: &LinkNotification) -> Option<(usize,
         || (link.message == WM_KEYDOWN && link.key != VK_RETURN as usize)
         || link.first < 0
         || link.last <= link.first
-        || link.last - link.first > 2048
     {
         return None;
     }
-    let mut buffer = vec![0u16; (link.last - link.first + 1) as usize];
+    // The action ID is in the Rich Edit field prefix, even when its visible URL spans many lines.
+    let last = link.last.min(link.first.saturating_add(128));
+    let mut buffer = [0u16; 129];
     let range = TextRange {
         first: link.first,
-        last: link.last,
+        last,
         buffer: buffer.as_mut_ptr(),
     };
     SendMessageW(edit, WM_USER + 75, 0, (&range as *const TextRange) as isize);
