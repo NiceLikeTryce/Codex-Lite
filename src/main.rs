@@ -1419,7 +1419,7 @@ impl App {
                     rect.top,
                     rect.right - rect.left,
                     rect.bottom - rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
                 );
             }
         }
@@ -4694,6 +4694,17 @@ mod tests {
             let picker = app.btn(MODEL);
             let original = text(picker);
             assert_eq!(original, "Beta");
+            let screen = GetDC(0);
+            let canvas = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 120, 30);
+            let previous = SelectObject(canvas, bitmap);
+            PatBlt(canvas, 0, 0, 120, 30, WHITENESS);
+            SendMessageW(picker, WM_ERASEBKGND, canvas as usize, 0);
+            assert_eq!(GetPixel(canvas, 2, 2), 0x00ff_ffff);
+            SelectObject(canvas, previous);
+            DeleteObject(bitmap);
+            DeleteDC(canvas);
+            ReleaseDC(0, screen);
             app.select("picker-test-target".into());
             app.sync_pickers();
             app.controls();

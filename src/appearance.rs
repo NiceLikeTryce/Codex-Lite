@@ -185,7 +185,11 @@ const MODEL_LEFT_PADDING: i32 = 8;
 const MODEL_ARROW_LANE: i32 = 24;
 pub const MODEL_CHROME_WIDTH: i32 = MODEL_LEFT_PADDING + MODEL_ARROW_LANE + 2;
 
-unsafe fn draw_model_button(dc: HDC, rect: RECT, control: H, disabled: bool) {
+unsafe fn draw_model_button(dc: HDC, rect: RECT, control: H, disabled: bool, highlight_strength: u32) {
+    fill(dc, rect, COMPOSER);
+    if highlight_strength > 0 {
+        highlight(dc, rect, COMPOSER, highlight_strength);
+    }
     let font = SelectObject(dc, SendMessageW(control, WM_GETFONT, 0, 0));
     let color = if disabled { MUTED } else { INK };
     SetTextColor(dc, theme::color(color));
@@ -246,6 +250,35 @@ unsafe fn draw_model_button(dc: HDC, rect: RECT, control: H, disabled: bool) {
         );
     }
     SelectObject(dc, font);
+}
+
+unsafe fn paint_model_button(dc: HDC, rect: RECT, control: H, disabled: bool, strength: u32) {
+    let bounds = RECT {
+        left: 0,
+        top: 0,
+        right: rect.right - rect.left,
+        bottom: rect.bottom - rect.top,
+    };
+    let memory = CreateCompatibleDC(dc);
+    if memory != 0 {
+        let bitmap = CreateCompatibleBitmap(dc, bounds.right, bounds.bottom);
+        if bitmap != 0 {
+            let old = SelectObject(memory, bitmap);
+            draw_model_button(memory, bounds, control, disabled, strength);
+            let painted = BitBlt(
+                dc, rect.left, rect.top, bounds.right, bounds.bottom, memory, 0, 0, SRCCOPY,
+            );
+            SelectObject(memory, old);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            if painted != 0 {
+                return;
+            }
+        } else {
+            DeleteDC(memory);
+        }
+    }
+    draw_model_button(dc, rect, control, disabled, strength);
 }
 
 unsafe fn draw_context(dc: HDC, rect: RECT, percent: f32) {
@@ -1114,6 +1147,19 @@ unsafe extern "system" fn hover_proc(
         Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
         Shell::{DefSubclassProc, RemoveWindowSubclass},
     };
+    if GetDlgCtrlID(h) as usize == MODEL {
+        match message {
+            WM_ERASEBKGND => return 1,
+            WM_SETTEXT => {
+                // The native button erases and paints immediately when its label
+                // changes. Defer that paint until the updated bounds are ready.
+                let result = DefWindowProcW(h, message, w, l);
+                InvalidateRect(h, std::ptr::null(), 0);
+                return result;
+            }
+            _ => {}
+        }
+    }
     if message == WM_NCDESTROY {
         if SIDEBAR_HOVER_RESET
             .get()
@@ -1797,11 +1843,14 @@ pub unsafe fn draw(b: isize) -> isize {
         SetTextColor(dc, theme::color(INK));
         flags = DT_CENTER;
     } else if id == MODEL {
-        fill(dc, rect, COMPOSER);
-        if selected || hovered {
-            highlight(dc, rect, COMPOSER, if selected { 16 } else { 10 });
-        }
-        draw_model_button(dc, rect, item.hwndItem, disabled);
+        let strength = if selected {
+            16
+        } else if hovered {
+            10
+        } else {
+            0
+        };
+        paint_model_button(dc, rect, item.hwndItem, disabled, strength);
         return 1;
     } else if matches!(id, SEND | STOP) {
         fill(dc, rect, COMPOSER);
