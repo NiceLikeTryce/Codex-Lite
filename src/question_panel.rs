@@ -957,6 +957,17 @@ unsafe fn reflow(pane: H) {
     ReleaseDC(pane, dc);
 }
 
+unsafe fn choice_at(list: H, point: isize) -> Option<usize> {
+    let hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, point);
+    let row = (hit as u16) as usize;
+    let y = (point >> 16) as i16 as i32;
+    let mut rect: RECT = zeroed();
+    (hit >> 16 == 0
+        && SendMessageW(list, LB_GETITEMRECT, row, &mut rect as *mut _ as isize) != LB_ERR as isize
+        && (rect.top..rect.bottom).contains(&y))
+    .then_some(row)
+}
+
 unsafe extern "system" fn choice_hover(
     list: H,
     message: u32,
@@ -967,19 +978,26 @@ unsafe extern "system" fn choice_hover(
 ) -> isize {
     if message == WM_NCDESTROY {
         RemoveWindowSubclass(list, Some(choice_hover), id);
+    } else if message == WM_LBUTTONDBLCLK {
+        let pane = GetParent(list);
+        if let Some(row) = choice_at(list, l) {
+            SendMessageW(list, LB_SETCURSEL, row, 0);
+            refresh_actions(pane);
+            let data = view(pane);
+            if data.review {
+                post(pane, CHOICES);
+            } else if data.custom_row == Some(row) {
+                SetFocus(GetDlgItem(pane, CUSTOM));
+            } else if IsWindowEnabled(GetDlgItem(pane, NEXT)) != 0 {
+                post(pane, NEXT);
+            }
+        }
+        return 0;
     } else if matches!(message, WM_MOUSEMOVE | WM_MOUSELEAVE) {
         let pointer = view_pointer(GetParent(list));
         if !pointer.is_null() {
             let hovered = if message == WM_MOUSEMOVE {
-                let hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, l);
-                let row = (hit as u16) as usize;
-                let y = ((l >> 16) as i16) as i32;
-                let mut rect: RECT = zeroed();
-                (hit >> 16 == 0
-                    && SendMessageW(list, LB_GETITEMRECT, row, &mut rect as *mut _ as isize)
-                        != LB_ERR as isize
-                    && (rect.top..rect.bottom).contains(&y))
-                .then_some(row)
+                choice_at(list, l)
             } else {
                 None
             };
@@ -1132,7 +1150,6 @@ unsafe extern "system" fn procedure(pane: H, message: u32, w: usize, l: isize) -
             let notify = (w >> 16) as u32;
             match id {
                 CHOICES if notify == LBN_SELCHANGE => refresh_actions(pane),
-                CHOICES if notify == LBN_DBLCLK && view(pane).review => post(pane, CHOICES),
                 CUSTOM if notify == EN_CHANGE => refresh_actions(pane),
                 LATER | SKIP | BACK | NEXT if notify == BN_CLICKED => post(pane, id),
                 _ => {}
@@ -1320,7 +1337,29 @@ mod tests {
             assert_eq!(selected_row(panel.window), Some(1));
             assert_eq!(text(GetDlgItem(panel.window, NEXT)), "Confirm");
             assert_ne!(IsWindowEnabled(GetDlgItem(panel.window, NEXT)), 0);
-            let Some(ResultAction::Async(_, answers)) = panel.handle(NEXT, panel.generation, true)
+            let mut command: MSG = zeroed();
+            assert_eq!(
+                PeekMessageW(&mut command, root, COMMAND, COMMAND, PM_REMOVE),
+                0
+            );
+            SendMessageW(
+                list,
+                WM_LBUTTONDBLCLK,
+                1,
+                ((bounds.bottom + 12) << 16 | 12) as isize,
+            );
+            assert_eq!(
+                PeekMessageW(&mut command, root, COMMAND, COMMAND, PM_REMOVE),
+                0
+            );
+            SendMessageW(list, WM_LBUTTONDBLCLK, 1, point);
+            assert_ne!(
+                PeekMessageW(&mut command, root, COMMAND, COMMAND, PM_REMOVE),
+                0
+            );
+            assert_eq!(command.wParam, NEXT as usize);
+            let Some(ResultAction::Async(_, answers)) =
+                panel.handle(command.wParam as i32, command.lParam as usize, true)
             else {
                 panic!("the explicit submit did not return the selected choice");
             };
