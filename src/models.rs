@@ -193,6 +193,12 @@ impl App {
             .map_or("", |m| m.default_effort.as_str())
     }
     pub fn sync_pickers(&self) {
+        if self.loading && self.pending.values().any(|request| matches!(
+            request,
+            Pending::Read(chat, epoch, _) if chat == &self.selected && *epoch == self.history_epoch
+        )) {
+            return;
+        }
         let model = self
             .effective_model()
             .map(|m| m.name.as_str())

@@ -1814,8 +1814,9 @@ impl App {
         }
         unsafe {
             let can_switch = !self.starting_turn() && !self.extra.scheduled_window;
-            let can_edit = self.can_edit_turn_options();
-            let enabled = self.online && can_edit && !self.catalog.is_empty();
+            // Keep the picker visually stable while loading chat metadata.
+            // The picker handler still waits for the selected chat to be ready.
+            let enabled = self.online && can_switch && !self.catalog.is_empty();
             let asking = self.question_panel.visible();
             if (GetWindowLongPtrW(self.input, GWL_STYLE) & WS_VISIBLE as isize != 0) == asking {
                 ShowWindow(self.input, if asking { SW_HIDE } else { SW_SHOWNA });
@@ -1865,7 +1866,7 @@ impl App {
             }
             EnableWindow(self.list, can_switch as i32);
             EnableWindow(self.heading, 1);
-            EnableWindow(self.project_label, can_edit as i32);
+            EnableWindow(self.project_label, self.can_edit_turn_options() as i32);
             SendMessageW(
                 self.input,
                 EM_SETREADONLY,
@@ -2123,7 +2124,6 @@ impl App {
         } else {
             Choice::load(&id).unwrap_or_default()
         };
-        self.sync_pickers();
         self.resumed = false;
         self.busy = false;
         self.live_turn.clear();
@@ -2139,6 +2139,7 @@ impl App {
             self.drafts.get(&id).map(String::as_str).unwrap_or(""),
         );
         if id.is_empty() {
+            self.sync_pickers();
             set(self.heading, "New chat");
             self.set_folder(&theme::workflow(|settings| settings.workspace.clone()));
             self.info("Ready");
@@ -2837,6 +2838,7 @@ impl App {
             if matches!(p, Pending::Read(..) | Pending::Turns(_, _, false)) {
                 self.loading = false;
                 self.history_parts = 0;
+                self.sync_pickers();
             }
             if matches!(&p, Pending::Stop(id) if id != &self.selected) {
                 return;
@@ -4669,6 +4671,43 @@ mod tests {
             GetModuleHandleW(std::ptr::null()),
             std::ptr::null(),
         )
+    }
+
+    #[test]
+    fn model_picker_stays_stable_until_selected_chat_metadata_arrives() {
+        unsafe {
+            let w = CreateWindowExW(
+                0, wide("STATIC").as_ptr(), std::ptr::null(), WS_OVERLAPPED,
+                0, 0, 900, 700, 0, 0, GetModuleHandleW(std::ptr::null()), std::ptr::null(),
+            );
+            let mut app = App::new(w, Server::launch(0).unwrap());
+            app.online = true;
+            app.catalog = vec![
+                Model::parse(&json!({"model":"a","displayName":"Alpha","isDefault":true})).unwrap(),
+                Model::parse(&json!({"model":"b","displayName":"Beta"})).unwrap(),
+            ];
+            app.selected = "picker-test-source".into();
+            app.choice = Choice::default();
+            app.defaults = Choice::default();
+            app.inherited = Choice { model: "b".into(), effort: String::new() };
+            app.sync_pickers();
+            let picker = app.btn(MODEL);
+            let original = text(picker);
+            assert_eq!(original, "Beta");
+            app.select("picker-test-target".into());
+            app.sync_pickers();
+            app.controls();
+            assert_eq!(text(picker), original);
+            assert_eq!(GetWindowLongPtrW(picker, GWL_STYLE) & WS_DISABLED as isize, 0);
+            assert!(!app.can_edit_turn_options());
+            let read = app.pending.iter().find_map(|(id, pending)| {
+                matches!(pending, Pending::Read(chat, _, false) if chat == "picker-test-target")
+                    .then_some(*id)
+            }).unwrap();
+            app.response(read, &json!({"result":{"thread":{"id":"picker-test-target","model":"a"}}}));
+            assert_eq!(text(picker), "Alpha");
+            DestroyWindow(w);
+        }
     }
 
     #[test]
