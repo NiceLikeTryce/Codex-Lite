@@ -397,11 +397,11 @@ impl Panel {
             rows.push(("Write my own answer".into(), String::new()));
         }
         let action_title = if review {
-            "Submit answers"
+            "Confirm"
         } else if flow.revising {
             "Back to review"
         } else if count == 1 {
-            "Submit answer"
+            "Confirm"
         } else if flow.step + 1 == count {
             "Review answers"
         } else {
@@ -728,8 +728,8 @@ impl App {
         let submitting = self.pending.values().any(|request| {
             matches!(
                 request,
-                Pending::QuestionResume(..) | Pending::QuestionSend(..)
-            )
+                Pending::QuestionResume(..)
+            ) || matches!(request, Pending::QuestionSend(chat, _) | Pending::QuestionSteer(chat, _) if chat == &self.selected)
         });
         unsafe {
             let focused = self.question_panel.owns(GetFocus());
@@ -841,12 +841,10 @@ unsafe fn refresh_actions(pane: H) {
     let before = GetWindowLongPtrW(edit, GWL_STYLE) & WS_VISIBLE as isize != 0;
     show_control(pane, CUSTOM, custom);
     let action = GetDlgItem(pane, NEXT);
-    let caption = if data.allowed {
-        data.action_title
-    } else if data.submitting {
+    let caption = if data.submitting && !data.allowed {
         "Submitting…"
     } else {
-        "Waiting for chat?"
+        data.action_title
     };
     if text(action) != caption {
         set(action, caption);
@@ -1266,7 +1264,7 @@ mod tests {
             set(custom, "fixture-only value");
             assert_eq!(text(action), "Review answers");
             assert!(panel.handle(NEXT, panel.generation, true).is_none());
-            assert_eq!(text(action), "Submit answers");
+            assert_eq!(text(action), "Confirm");
             assert_eq!(view(panel.window).rows[1].1, "Hidden answer");
             assert_eq!(text(GetDlgItem(panel.window, BACK)), "Edit answer");
             select_option(&panel, 0);
@@ -1309,11 +1307,24 @@ mod tests {
             assert_eq!(selected_row(panel.window), Some(0));
             assert!(panel.handle(NEXT, panel.generation, false).is_none());
             panel.sync("chat", true, true, 0);
+            panel.place(10, 600, 480, 260);
+            let list = GetDlgItem(panel.window, CHOICES);
+            let mut bounds: RECT = zeroed();
+            assert_ne!(
+                SendMessageW(list, LB_GETITEMRECT, 1, &mut bounds as *mut _ as isize),
+                LB_ERR as isize
+            );
+            let point = (((bounds.top + bounds.bottom) / 2) << 16 | 12) as isize;
+            SendMessageW(list, WM_LBUTTONDOWN, 1, point);
+            SendMessageW(list, WM_LBUTTONUP, 0, point);
+            assert_eq!(selected_row(panel.window), Some(1));
+            assert_eq!(text(GetDlgItem(panel.window, NEXT)), "Confirm");
+            assert_ne!(IsWindowEnabled(GetDlgItem(panel.window, NEXT)), 0);
             let Some(ResultAction::Async(_, answers)) = panel.handle(NEXT, panel.generation, true)
             else {
                 panic!("the explicit submit did not return the selected choice");
             };
-            assert_eq!(answers["choice"], "Recommended");
+            assert_eq!(answers["choice"], "Alternative");
             DestroyWindow(root);
         }
     }

@@ -477,7 +477,8 @@ enum Pending {
     Start,
     Resume,
     QuestionResume(String),
-    QuestionSend(String),
+    QuestionSend(String, String),
+    QuestionSteer(String, String),
     Release,
     Send,
     Stop(String),
@@ -2298,10 +2299,13 @@ impl App {
 
     fn can_submit_question_answers(&self) -> bool {
         self.online
-            && !self.busy
             && !self.loading
             && !self.starting_turn()
             && !self.selected.is_empty()
+            && !self
+                .pending
+                .values()
+                .any(|p| matches!(p, Pending::QuestionSteer(chat, _) if chat == &self.selected))
     }
 
     fn submit_question_answers(&mut self, item: &str, choices: &HashMap<String, String>) {
@@ -2316,12 +2320,15 @@ impl App {
         else {
             return;
         };
-        self.busy = true;
-        if self.resumed {
+        if self.busy && !self.live_turn.is_empty() {
+            self.steer_question(&reply);
+            return;
+        }
+        if self.resumed && !self.busy {
+            self.busy = true;
             self.send_question_turn(&reply);
         } else {
-            let mut params =
-                json!({"threadId":self.selected,"cwd":self.workspace,"excludeTurns":true});
+            let mut params = json!({"threadId":self.selected,"cwd":self.workspace});
             if Choice::workspace(&self.selected).is_some() {
                 params["runtimeWorkspaceRoots"] = json!([self.workspace]);
             }
@@ -2337,10 +2344,19 @@ impl App {
         let mut params = self.turn_options();
         params["input"] = json!(models::prompt_input(reply, &[]));
         self.req(
-            Pending::QuestionSend(reply.to_owned()),
+            Pending::QuestionSend(self.selected.clone(), reply.to_owned()),
             "turn/start",
             params,
         );
+    }
+    fn steer_question(&mut self, reply: &str) {
+        self.req(
+            Pending::QuestionSteer(self.selected.clone(), reply.to_owned()),
+            "turn/steer",
+            json!({"threadId":self.selected,"expectedTurnId":self.live_turn,
+                   "input":models::prompt_input(reply, &[])}),
+        );
+        self.show_steer_feedback("Sending answer…");
     }
     fn send(&mut self) {
         if !self.online || self.loading {
@@ -2816,14 +2832,9 @@ impl App {
             if matches!(&p, Pending::Stop(id) if id != &self.selected) {
                 return;
             }
-            if matches!(
-                p,
-                Pending::Start
-                    | Pending::Resume
-                    | Pending::Send
-                    | Pending::QuestionResume(_)
-                    | Pending::QuestionSend(..)
-            ) {
+            if matches!(p, Pending::Start | Pending::Resume | Pending::Send)
+                || matches!(&p, Pending::QuestionSend(chat, _) if chat == &self.selected)
+            {
                 self.busy = false;
             }
             let error = strv(&m["error"], "message");
@@ -3039,20 +3050,41 @@ impl App {
             }
             Pending::QuestionResume(reply) => {
                 let thread = &v["thread"];
-                if strv(thread, "id") != self.selected
-                    || thread["status"]["type"] == "active"
-                    || entries(&thread["turns"]).any(|turn| strv(turn, "status") == "inProgress")
-                {
-                    self.busy = false;
-                    self.info(
-                        "The chat is busy. Submit your answers when the current turn finishes.",
-                    );
+                if strv(thread, "id") != self.selected {
                     return;
                 }
                 self.resumed = true;
+                if let Some(turn) = entries(&thread["turns"])
+                    .filter(|t| t["status"] == "inProgress")
+                    .last()
+                {
+                    self.live_turn = strv(turn, "id").to_owned();
+                    self.busy = true;
+                }
+                if self.busy || thread["status"]["type"] == "active" {
+                    if self.live_turn.is_empty() {
+                        self.info("The current turn could not be identified. Your answer is still selected.");
+                    } else {
+                        self.steer_question(&reply);
+                    }
+                    return;
+                }
+                self.busy = true;
                 self.send_question_turn(&reply);
             }
-            Pending::QuestionSend(reply) => {
+            Pending::QuestionSteer(chat, reply) => {
+                if chat == self.selected {
+                    if let Some(answers) = questions::decode_replies(&reply) {
+                        self.history.question_answers.extend(answers);
+                        self.dirty = true;
+                    }
+                    self.show_steer_feedback("Answer sent");
+                }
+            }
+            Pending::QuestionSend(chat, reply) => {
+                if chat != self.selected {
+                    return;
+                }
                 if let Some(answers) = questions::decode_replies(&reply) {
                     self.history.question_answers.extend(answers);
                     self.dirty = true;
@@ -5233,6 +5265,69 @@ mod tests {
             assert!(app.writer_retry.is_none());
             assert_eq!(text(app.input), "Edited draft");
             DestroyWindow(w);
+        }
+    }
+
+    #[test]
+    fn confirming_question_steers_busy_turn_and_preserves_retry() {
+        unsafe {
+            let window = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                std::ptr::null(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                900,
+                700,
+                0,
+                0,
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null(),
+            );
+            let mut app = App::new(window, Server::launch(0).unwrap());
+            app.online = true;
+            app.selected = "question-test".into();
+            app.busy = true;
+            app.resumed = true;
+            app.live_turn = "active".into();
+            let item = "call_question";
+            let key = questions::answer_key(item, 0);
+            app.history.async_questions.insert(
+                item.into(),
+                vec![questions::AsyncQuestion {
+                    title: "Choose?".into(),
+                    options: vec!["One".into(), "Two".into()],
+                }],
+            );
+            let choices = HashMap::from([(key.clone(), "Two".into())]);
+            for success in [false, true] {
+                assert!(app.can_submit_question_answers());
+                app.submit_question_answers(item, &choices);
+                let request = app
+                    .pending
+                    .iter()
+                    .find_map(|(id, p)| {
+                        matches!(p, Pending::QuestionSteer(chat, _) if chat == "question-test")
+                            .then_some(*id)
+                    })
+                    .unwrap();
+                assert!(!app.can_submit_question_answers());
+                app.response(
+                    request,
+                    &if success {
+                        json!({"result":{"turnId":"active"}})
+                    } else {
+                        json!({"error":{"message":"retry"}})
+                    },
+                );
+                assert_eq!(app.history.question_answers.contains_key(&key), success);
+                assert!(app.busy);
+                assert_eq!(app.live_turn, "active");
+                assert_eq!(app.queued_count(), 0);
+            }
+            assert_eq!(app.history.question_answers[&key], "Two");
+            DestroyWindow(window);
         }
     }
 
