@@ -3,6 +3,7 @@ mod appearance;
 mod archive;
 mod chatmenu;
 mod document;
+mod completion;
 mod editor;
 mod extras;
 mod file_links;
@@ -67,6 +68,7 @@ const UI_FONT: &str = "Segoe UI";
 const OUTPUT_ID: usize = 133;
 const INPUT_ID: usize = 134;
 const SERVER_READY: u32 = WM_APP + 1;
+const WINDOW_REACTIVATED: u32 = WM_APP + 115;
 const USAGE: usize = 135;
 const CONTEXT: usize = 136;
 const CONTEXT_NOTIFY: u32 = 0x0100;
@@ -450,6 +452,7 @@ fn weekly_remaining(v: &Value) -> Option<i64> {
         .map(|used| 100 - used.clamp(0, 100))
 }
 enum Pending {
+    Completion(String, u64, String),
     Init,
     Account,
     Limits,
@@ -2749,6 +2752,12 @@ impl App {
             return;
         };
         match p {
+            Pending::Completion(chat, epoch, turn) => {
+                if chat == self.selected && epoch == self.history_epoch && !self.loading {
+                    self.apply_saved_completion(&turn, &m["result"]);
+                }
+                return;
+            }
             Pending::Remote(request) => {
                 self.remote_reply(request, m);
                 return;
@@ -3368,6 +3377,13 @@ impl App {
                 let t = &p["turn"];
                 self.history.complete_turn(t);
                 self.dirty = true;
+                if completed {
+                    if self.loading {
+                        self.read_recent_chat();
+                    } else {
+                        self.check_saved_completion(strv(t, "id"));
+                    }
+                }
                 if completed && self.start_follow_up(thread) {
                     self.rebuild_list();
                     return;
@@ -3662,6 +3678,23 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
         WM_ACTIVATE if a & 0xffff == WA_INACTIVE as usize => {
             window_placement::finish_launch_raise(w);
             DefWindowProcW(w, m, a, b)
+        }
+        WM_ACTIVATE => {
+            PostMessageW(w, WINDOW_REACTIVATED, 0, 0);
+            DefWindowProcW(w, m, a, b)
+        }
+        WINDOW_REACTIVATED => {
+            APP.with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut() {
+                    if let Some(app) = slot.as_mut() {
+                        app.tick();
+                        InvalidateRect(app.output, std::ptr::null(), 0);
+                        let turn = app.live_turn.clone();
+                        app.check_saved_completion(&turn);
+                    }
+                }
+            });
+            0
         }
         WM_TIMER if a == PROGRESS_TIMER => {
             APP.with(|slot| {
