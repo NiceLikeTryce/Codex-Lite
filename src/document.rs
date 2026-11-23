@@ -1043,6 +1043,86 @@ fn compact_table(
     out.push_str(r"\pard ");
 }
 
+// Scheduled tasks persist their delivery envelope as assistant text. Only unwrap
+// complete replies so XML examples, prompts, and ordinary messages stay intact.
+fn heartbeat_message(body: &str) -> Option<&str> {
+    let fields = body
+        .trim()
+        .strip_prefix("<heartbeat>")?
+        .strip_suffix("</heartbeat>")?;
+    let (id, fields) = fields
+        .trim_start()
+        .strip_prefix("<automation_id>")?
+        .split_once("</automation_id>")?;
+    let id = id.trim();
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    let (decision, fields) = fields
+        .trim_start()
+        .strip_prefix("<decision>")?
+        .split_once("</decision>")?;
+    if !matches!(decision.trim(), "NOTIFY" | "DONT_NOTIFY") {
+        return None;
+    }
+    let message = fields
+        .trim()
+        .strip_prefix("<message>")?
+        .strip_suffix("</message>")?;
+    (!message.contains("</message>")).then(|| message.trim_matches(['\r', '\n']))
+}
+
+#[cfg(test)]
+#[test]
+fn automation_transcript_displays_the_message_from_saved_and_live_replies() {
+    let message = "Inkling 2 Mini has been reported as released, but its details still need verification. The site has not been updated.";
+    let wrapped = format!(
+        "<heartbeat>\n  <automation_id>update-model-signal-news</automation_id>\n  <decision>NOTIFY</decision>\n  <message>{message}</message>\n</heartbeat>"
+    );
+    let render = |history: &History| unsafe { transcript(0, history, Path::new(".")).rtf };
+    let saved = History::load(
+        &json!({"turns":[{"id":"scheduled","status":"completed","items":[
+            {"id":"reply","type":"agentMessage","phase":"final_answer","text":wrapped}
+        ]}]}),
+    );
+    assert_eq!(saved.messages[0].2, wrapped);
+
+    let mut live = History::load(&Value::Null);
+    let (start, rest) = wrapped.split_at(wrapped.find(message).unwrap());
+    live.update("reply", "Codex", start, true);
+    live.update("reply", "Codex", rest, true);
+    for output in [render(&saved), render(&live)] {
+        assert!(output.contains(message));
+        for marker in [
+            "<heartbeat>",
+            "<decision>",
+            "<message>",
+            "update-model-signal-news",
+        ] {
+            assert!(!output.contains(marker));
+        }
+    }
+    for literal in [
+        format!("~~~xml\n{wrapped}\n~~~"),
+        format!("Example:\n{wrapped}"),
+        wrapped.replace("NOTIFY", "UNKNOWN"),
+    ] {
+        assert_eq!(heartbeat_message(&literal), None);
+    }
+    assert_eq!(
+        heartbeat_message(&wrapped.replace("NOTIFY", "DONT_NOTIFY")),
+        Some(message)
+    );
+    let prompt = History::load(&json!({"turns":[{"items":[
+        {"id":"prompt","type":"userMessage","content":[{"type":"text","text":wrapped}]}
+    ]}]}));
+    assert!(render(&prompt).contains("<heartbeat>"));
+}
+
 fn assistant_message(
     out: &mut String,
     body: &str,
@@ -1053,6 +1133,7 @@ fn assistant_message(
     files: &FileLinks<'_>,
     measure: impl Fn(&str) -> i32,
 ) {
+    let body = heartbeat_message(body).unwrap_or(body);
     let mut offset = 0;
     if body.contains("\x60\x60\x60") || body.contains("~~~") {
         let mut depth = 0;
@@ -1626,7 +1707,7 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
                         );
                         message(
                             &mut out,
-                            line,
+                            heartbeat_message(line).unwrap_or(line),
                             content.saturating_sub(2),
                             code,
                             &mut actions,
