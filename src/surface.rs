@@ -299,20 +299,20 @@ struct PromptRows {
 
 struct PromptImages {
     edit: H,
-    anchors: Vec<(isize, Rc<images::Thumbnail>)>,
+    anchors: Vec<(isize, Vec<Rc<images::Thumbnail>>)>,
     without_copy: Vec<usize>,
 }
 
 pub unsafe fn set_prompt_images(
     edit: H,
-    pictures: Vec<Rc<images::Thumbnail>>,
+    picture_rows: Vec<Vec<Rc<images::Thumbnail>>>,
     without_copy: Vec<usize>,
 ) {
-    let next = (!pictures.is_empty() || !without_copy.is_empty()).then(|| PromptImages {
+    let next = (!picture_rows.is_empty() || !without_copy.is_empty()).then(|| PromptImages {
         edit,
-        anchors: document::image_anchors(edit, pictures.len())
+        anchors: document::image_anchors(edit, picture_rows.len())
             .into_iter()
-            .map(|(index, character)| (character, pictures[index].clone()))
+            .map(|(index, character)| (character, picture_rows[index].clone()))
             .collect(),
         without_copy,
     });
@@ -327,7 +327,7 @@ unsafe fn draw_prompt_images(edit: H, dc: HDC, client: RECT) {
         };
         let saved = SaveDC(dc);
         IntersectClipRect(dc, client.left, client.top, client.right, client.bottom);
-        for (character, image) in &active.anchors {
+        for (character, row) in &active.anchors {
             let mut point: POINT = zeroed();
             SendMessageW(
                 edit,
@@ -336,18 +336,21 @@ unsafe fn draw_prompt_images(edit: H, dc: HDC, client: RECT) {
                 *character,
             );
             let top = point.y + document::PROMPT_IMAGE_TOP;
-            if top + image.height <= client.top || top >= client.bottom {
-                continue;
+            let mut left = point.x;
+            for image in row {
+                if top + image.height > client.top && top < client.bottom {
+                    image.draw(
+                        dc,
+                        RECT {
+                            left,
+                            top,
+                            right: left + image.width,
+                            bottom: top + image.height,
+                        },
+                    );
+                }
+                left += image.width + document::PROMPT_IMAGE_GAP;
             }
-            image.draw(
-                dc,
-                RECT {
-                    left: point.x,
-                    top,
-                    right: point.x + image.width,
-                    bottom: top + image.height,
-                },
-            );
         }
         RestoreDC(dc, saved);
     });
@@ -953,14 +956,17 @@ unsafe fn composite(edit: H, target: H, dc: HDC) {
                 h,
                 theme::color(appearance::CANVAS),
             );
+            paint_transcript_overlays(edit, background_dc, r, rounded);
             BitBlt(dc, 0, 0, w, h, background_dc, 0, 0, SRCCOPY);
             SelectObject(background_dc, previous_background);
         } else {
+            paint_transcript_overlays(edit, foreground_dc, r, rounded);
             BitBlt(dc, 0, 0, w, h, foreground_dc, 0, 0, SRCCOPY);
         }
         SelectObject(foreground_dc, previous);
     } else {
         SendMessageW(edit, PRINT_TEXT, dc as usize, 0);
+        paint_transcript_overlays(edit, dc, r, rounded);
     }
     for bitmap in [foreground, background] {
         if bitmap != 0 {
@@ -972,6 +978,9 @@ unsafe fn composite(edit: H, target: H, dc: HDC) {
             DeleteDC(layer);
         }
     }
+}
+
+unsafe fn paint_transcript_overlays(edit: H, dc: HDC, r: RECT, rounded: bool) {
     paint_code_buttons(edit, dc, r);
     if rounded {
         draw_prompt_images(edit, dc, r);

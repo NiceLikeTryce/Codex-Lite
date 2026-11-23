@@ -1471,11 +1471,19 @@ impl App {
         let mut transcript: RECT = zeroed();
         GetClientRect(self.w, &mut client);
         GetWindowRect(self.output, &mut transcript);
-        if point.y < transcript.top || point.y >= transcript.bottom {
+        MapWindowPoints(0, self.w, (&mut transcript as *mut RECT).cast(), 2);
+        ScreenToClient(self.w, &mut point);
+        if point.x < appearance::chat_sidebar_width(self.w, client.right)
+            || point.x >= client.right
+            || point.y < transcript.top
+            || point.y >= client.bottom
+        {
             return None;
         }
-        ScreenToClient(self.w, &mut point);
-        (point.x >= appearance::chat_sidebar_width(self.w, client.right) && point.x < client.right)
+        let (column_left, column_width) = appearance::column(self.w, client.right);
+        (point.y < transcript.bottom
+            || point.x < column_left
+            || point.x >= column_left + column_width)
             .then_some(self.output)
     }
 
@@ -2535,7 +2543,7 @@ impl App {
                     .then(|| surface::line_top(self.output, first))
                     .flatten();
                 SendMessageW(self.output, WM_SETREDRAW, 0, 0);
-                let (rtf, pictures, prompts_without_copy) = if self.diff_mode {
+                let (rtf, picture_rows, prompts_without_copy) = if self.diff_mode {
                     self.transcript_actions.clear();
                     (document::diff(&s), Vec::new(), Vec::new())
                 } else {
@@ -2547,7 +2555,7 @@ impl App {
                     self.transcript_actions = transcript.actions;
                     (
                         transcript.rtf,
-                        transcript.pictures,
+                        transcript.picture_rows,
                         transcript.prompts_without_copy,
                     )
                 };
@@ -2562,7 +2570,7 @@ impl App {
                         .any(|action| matches!(action, document::Action::SaveCode { .. })),
                 );
                 document::display(self.output, rtf);
-                surface::set_prompt_images(self.output, pictures, prompts_without_copy);
+                surface::set_prompt_images(self.output, picture_rows, prompts_without_copy);
                 let restored_bookmark = !self.loading
                     && !self.diff_mode
                     && self
@@ -6021,6 +6029,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             app.history.item(&json!({"type":"userMessage","id":"image-prompt","content":[
                 {"type":"text","text":"# Files mentioned by the user:\n\n## codex-clipboard-imagenamehere.png\nImage attachment: true\n\n## My request:\nVisible caption.\n\n"},
                 {"type":"text","text":"<image name=[Image #1] path=\"C:\\CodexLite\\codex-clipboard-imagenamehere.png\">"},
+                attachment.clone(),
                 attachment
             ]}));
             app.dirty = true;
@@ -6031,24 +6040,30 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             SendMessageW(output, WM_PRINTCLIENT, memory as usize, PRF_CLIENT as isize);
             assert!(has_red(), "transcript thumbnail did not paint the image");
             let caption = transcript_position(output, "Visible caption.");
-            let last_image_row = (0..client.bottom)
-                .step_by(3)
+            let is_red = |x, y| {
+                let color = GetPixel(memory, x, y);
+                color != 0xffff_ffff
+                    && (color & 0xff) > 175
+                    && ((color >> 8) & 0xff) < 70
+                    && ((color >> 16) & 0xff) < 60
+            };
+            let last_image_row = (0..caption.y)
                 .rev()
-                .find(|&y| {
-                    (caption.x..(caption.x + 80).min(client.right))
-                        .step_by(3)
-                        .any(|x| {
-                            let color = GetPixel(memory, x, y);
-                            color != 0xffff_ffff
-                                && (color & 0xff) > 175
-                                && ((color >> 8) & 0xff) < 70
-                                && ((color >> 16) & 0xff) < 60
-                        })
-                })
-                .expect("transcript thumbnail near its caption");
+                .find(|&y| is_red(caption.x + 10, y))
+                .expect("transcript thumbnail above its caption");
+            let caption_gap = caption.y - last_image_row - 1;
             assert!(
-                caption.y - last_image_row >= document::PROMPT_IMAGE_BOTTOM,
-                "the thumbnail had insufficient space above its caption"
+                (document::PROMPT_IMAGE_BOTTOM..=16).contains(&caption_gap),
+                "unexpected gap below thumbnails: {caption_gap}px"
+            );
+
+            let red_columns: Vec<_> = (0..client.right)
+                .filter(|&x| is_red(x, last_image_row))
+                .collect();
+            assert_eq!(red_columns.len(), 2 * 80);
+            assert_eq!(
+                red_columns[80] - red_columns[79] - 1,
+                document::PROMPT_IMAGE_GAP
             );
             app.extra.sent();
             app.render();
@@ -6731,6 +6746,21 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                         Some(output)
                     );
                 }
+                let input_bounds = bounds(app.input);
+                let composer_y = (input_bounds.top + input_bounds.bottom) / 2;
+                for x in [(boxes[0].0 + boxes[0].2) / 2, (boxes[0].1 + boxes[0].3) / 2] {
+                    assert_eq!(
+                        app.middle_scroll_target(POINT { x, y: composer_y }),
+                        Some(output)
+                    );
+                }
+                assert_eq!(
+                    app.middle_scroll_target(POINT {
+                        x: (input_bounds.left + input_bounds.right) / 2,
+                        y: composer_y,
+                    }),
+                    None
+                );
             }
             app.scroll_to_end = true;
             app.dirty = true;

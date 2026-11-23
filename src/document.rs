@@ -122,7 +122,7 @@ pub enum Action {
 pub struct Rendered {
     pub rtf: String,
     pub actions: Vec<Action>,
-    pub pictures: Vec<std::rc::Rc<images::Thumbnail>>,
+    pub picture_rows: Vec<Vec<std::rc::Rc<images::Thumbnail>>>,
     pub prompts_without_copy: Vec<usize>,
 }
 #[repr(C, packed(4))]
@@ -1310,7 +1310,8 @@ pub(super) const PROMPT_COPY_HEIGHT: i32 = 26;
 pub(super) const PROMPT_COPY_GAP: i32 = 3;
 pub(super) const PROMPT_COPY_INSET: i32 = 6;
 pub(super) const PROMPT_IMAGE_TOP: i32 = 8;
-pub(super) const PROMPT_IMAGE_BOTTOM: i32 = 8;
+pub(super) const PROMPT_IMAGE_BOTTOM: i32 = 2;
+pub(super) const PROMPT_IMAGE_GAP: i32 = 4;
 
 fn visible_prompt_line<'a>(line: &'a str, files: &FileLinks<'_>) -> Cow<'a, str> {
     if has_inline_link(line, files) {
@@ -1382,12 +1383,8 @@ pub fn clean_user_text(text: &str, images: bool) -> String {
         .join("\n")
 }
 
-fn reserve_picture(out: &mut String, index: usize, height: i32, twips: &impl Fn(i32) -> i32) {
-    let size = (twips(height + PROMPT_IMAGE_TOP + PROMPT_IMAGE_BOTTOM) / 10).max(2);
-    let _ = write!(
-        out,
-        r"{{\v\u{IMAGE_MARKER}?{index}\u{IMAGE_END}?}}{{\fs{size}\~}}"
-    );
+fn reserve_picture(out: &mut String, index: usize) {
+    let _ = write!(out, r"{{\v\u{IMAGE_MARKER}?{index}\u{IMAGE_END}?}}\~");
 }
 
 pub unsafe fn image_anchors(edit: H, count: usize) -> Vec<(usize, isize)> {
@@ -1462,7 +1459,7 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
     let mut out = header();
     let mut actions = Vec::new();
     let mut prompt_index = 0;
-    let mut rendered_pictures = Vec::new();
+    let mut rendered_picture_rows = Vec::new();
     let mut prompts_without_copy = Vec::new();
     let copy_space = twips(PROMPT_COPY_GAP + PROMPT_COPY_HEIGHT + 4);
     let mut previous_has_copy = false;
@@ -1502,12 +1499,29 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
             if !previous_has_copy {
                 prompts_without_copy.push(prompt_index);
             }
-            let bottom_padding = twips(if image_only { 8 } else { PROMPT_BOTTOM_PADDING });
-            let image_width = |picture: &Option<std::rc::Rc<images::Thumbnail>>| {
-                picture.as_ref().map_or(125, |picture| picture.width)
-            };
+            let bottom_padding = twips(if image_only { 2 } else { PROMPT_BOTTOM_PADDING });
             let min_width = (2 * horizontal_padding + 4).min(width);
             let max_width = (width * 2 / 3).max(min_width);
+            let image_capacity = (max_width - 2 * horizontal_padding - right_inset_px).max(1);
+            let mut image_rows: Vec<Vec<std::rc::Rc<images::Thumbnail>>> = Vec::new();
+            let mut row_width = 0;
+            let mut image_row_width = 0;
+            for picture in pictures {
+                let Some(picture) = picture else {
+                    image_rows.push(Vec::new());
+                    row_width = 0;
+                    image_row_width = image_row_width.max(125);
+                    continue;
+                };
+                if row_width == 0 || row_width + PROMPT_IMAGE_GAP + picture.width > image_capacity {
+                    image_rows.push(Vec::new());
+                    row_width = picture.width;
+                } else {
+                    row_width += PROMPT_IMAGE_GAP + picture.width;
+                }
+                image_rows.last_mut().unwrap().push(picture.clone());
+                image_row_width = image_row_width.max(row_width);
+            }
             let text_width = if dc == 0 {
                 max_width
             } else {
@@ -1536,28 +1550,57 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
                     .max()
                     .unwrap_or(0)
             };
-            let image_row_width = pictures.iter().map(&image_width).max().unwrap_or(0);
             let bubble_width = (text_width.max(image_row_width) + 2 * horizontal_padding)
                 .clamp(min_width, max_width);
             let left = twips(width - bubble_width);
             let right = twips(width);
             let _ = write!(
                 out,
-                r"\trowd\trleft{left}\trgaph{gutter}\clbrdrt\brdrnil\clbrdrl\brdrnil\clbrdrb\brdrnil\clbrdrr\brdrnil\clcbpat10\cellx{right}\pard\intbl\ql\li0\fi0\ri{right_padding}\sb{vertical_padding}\sa{bottom_padding}\f0\fs{content}\cf1 {{\v\u{PROMPT_MARKER}?{prompt_index}\u{PROMPT_END}?}}"
+                r"\trowd\trleft{left}\trgaph{gutter}\clbrdrt\brdrnil\clbrdrl\brdrnil\clbrdrb\brdrnil\clbrdrr\brdrnil\clcbpat10\cellx{right}"
             );
-            for (i, picture) in pictures.iter().enumerate() {
-                if i != 0 {
-                    out.push_str(r"\line ");
+            let image_row_count = image_rows.len();
+            for (i, row) in image_rows.into_iter().enumerate() {
+                let before = if i == 0 { vertical_padding } else { 0 };
+                let last = i + 1 == image_row_count && body.is_empty();
+                let after = if last { bottom_padding } else { 0 };
+                let _ = write!(
+                    out,
+                    r"\pard\intbl\ql\li0\fi0\ri{right_padding}\sb{before}\sa{after}\f0\fs{content}\cf1 "
+                );
+                if i == 0 {
+                    let _ = write!(
+                        out,
+                        r"{{\v\u{PROMPT_MARKER}?{prompt_index}\u{PROMPT_END}?}}"
+                    );
                 }
-                if let Some(picture) = picture {
-                    reserve_picture(&mut out, rendered_pictures.len(), picture.height, &twips);
-                    rendered_pictures.push(picture.clone());
+                if let Some(height) = row.iter().map(|picture| picture.height).max() {
+                    let line_height = twips(height + PROMPT_IMAGE_TOP + PROMPT_IMAGE_BOTTOM);
+                    let _ = write!(out, r"\sl-{line_height}\slmult0 ");
+                    reserve_picture(&mut out, rendered_picture_rows.len());
+                    rendered_picture_rows.push(row);
                 } else {
                     rich_text(&mut out, "Image attachment");
                 }
+                if !last {
+                    out.push_str(r"\par ");
+                }
             }
-            if !pictures.is_empty() && !body.is_empty() {
-                out.push_str(r"\line ");
+            if !image_only {
+                let before = if pictures.is_empty() {
+                    vertical_padding
+                } else {
+                    0
+                };
+                let _ = write!(
+                    out,
+                    r"\pard\intbl\ql\li0\fi0\ri{right_padding}\sb{before}\sa{bottom_padding}\f0\fs{content}\cf1 "
+                );
+                if pictures.is_empty() {
+                    let _ = write!(
+                        out,
+                        r"{{\v\u{PROMPT_MARKER}?{prompt_index}\u{PROMPT_END}?}}"
+                    );
+                }
             }
             message(&mut out, body, content, code, &mut actions, &files, None);
             out.push_str(r"\cell\row ");
@@ -1636,7 +1679,7 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
     Rendered {
         rtf: out,
         actions,
-        pictures: rendered_pictures,
+        picture_rows: rendered_picture_rows,
         prompts_without_copy,
     }
 }
