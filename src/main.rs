@@ -1619,6 +1619,14 @@ impl App {
                     "Clipboard unavailable."
                 });
             }
+            document::Action::CopyReply(reply) => {
+                let copied = unsafe { chatmenu::copy(self.w, &reply) };
+                self.info(if copied {
+                    "Reply copied"
+                } else {
+                    "Clipboard unavailable."
+                });
+            }
             document::Action::SaveCode { code, language } => {
                 match workspace::save_code(self.w, &language) {
                     Ok(Some(path)) => match std::fs::write(path, code) {
@@ -2563,11 +2571,14 @@ impl App {
                     self.output,
                     !self.diff_mode && self.history.messages.iter().any(|(_, who, _)| who == "You"),
                 );
-                surface::code_buttons(
+                surface::transcript_buttons(
                     self.output,
                     self.transcript_actions
                         .iter()
                         .any(|action| matches!(action, document::Action::SaveCode { .. })),
+                    self.transcript_actions
+                        .iter()
+                        .any(|action| matches!(action, document::Action::CopyReply(_))),
                 );
                 document::display(self.output, rtf);
                 surface::set_prompt_images(self.output, picture_rows, prompts_without_copy);
@@ -3619,6 +3630,7 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                             if let Some(
                                 action @ (document::Action::ToggleWork(_)
                                 | document::Action::CopyCode(_)
+                                | document::Action::CopyReply(_)
                                 | document::Action::SaveCode { .. }),
                             ) = app.transcript_actions.get(a).cloned()
                             {
@@ -5902,7 +5914,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 (&mut format as *mut RECT) as isize,
             );
             assert!(
-                surface::copy_button(
+                surface::copy_target(
                     app.output,
                     POINT {
                         x: format.right - 8,
@@ -6092,6 +6104,57 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             ReleaseDC(output, dc);
             DestroyWindow(window);
             std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn reply_copy_is_below_the_left_edge_and_keeps_the_full_reply() {
+        unsafe extern "system" fn record_copy(
+            h: H, message: u32, w: usize, l: isize, _: usize, data: usize,
+        ) -> isize {
+            if message == INLINE_ACTION_AT {
+                *(data as *mut Option<(usize, H)>) = Some((w, l));
+                return 0;
+            }
+            windows_sys::Win32::UI::Shell::DefSubclassProc(h, message, w, l)
+        }
+        unsafe {
+            let window = make_resume_test_window();
+            let mut app = App::new(window, Server::launch(0).unwrap());
+            app.layout();
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            let mut requested: Option<(usize, H)> = None;
+            windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                window, Some(record_copy), 1, &mut requested as *mut _ as usize,
+            );
+            let edit = app.output;
+            let body = "**Reply heading**\n\n```text\nsample code\n```";
+            app.history.update("first", "Codex", body, false);
+            app.history.update("prompt", "You", "Follow-up question.", false);
+            app.history.update("last", "Codex", "Second reply.", false);
+            app.render();
+            for (text, expected) in [("Reply heading", body), ("Second reply.", "Second reply.")] {
+                let start = transcript_position(edit, text);
+                let point = POINT { x: start.x + 3, y: start.y + 3 };
+                let (bounds, action) = document::reply_copy_target(edit, point).expect("reply footer");
+                let mut column: RECT = zeroed();
+                SendMessageW(edit, EM_GETRECT, 0, &mut column as *mut _ as isize);
+                assert_eq!(bounds.left, column.left);
+                let last = if expected == body { transcript_position(edit, "sample code") } else { start };
+                assert!(bounds.top > last.y);
+                let click = POINT { x: bounds.left + 10, y: bounds.top + 10 };
+                assert_eq!(document::reply_copy_target(edit, click).map(|(_, index)| index), Some(action));
+                assert!(matches!(&app.transcript_actions[action], document::Action::CopyReply(copied) if copied == expected));
+                assert!(surface::copy_button(edit, click).is_some());
+                let l = (click.x as isize & 0xffff) | (click.y as isize) << 16;
+                SendMessageW(edit, WM_MOUSEMOVE, 0, l);
+                SendMessageW(edit, WM_LBUTTONDOWN, 1, l);
+                SendMessageW(edit, WM_LBUTTONUP, 0, l);
+                assert_eq!(requested.take(), Some((action, edit)));
+            }
+            let prompt = transcript_position(edit, "Follow-up question.");
+            assert!(document::reply_copy_target(edit, prompt).is_none());
+            DestroyWindow(window);
         }
     }
 
@@ -6310,7 +6373,11 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
 
                 let fill = theme::color(appearance::COMPOSER);
                 let canvas = theme::color(appearance::CANVAS);
-                let covered: Vec<_> = (format.top..(format.top + 130))
+                let first_line = position(find("Short human prompt.")).y;
+                let last_line = position(find("Second prompt line.")).y;
+                let top_limit = (first_line - 24).max(client.top);
+                let bottom_limit = (last_line + 48).min(client.bottom);
+                let covered: Vec<_> = (top_limit..bottom_limit)
                     .step_by(2)
                     .flat_map(|y| (format.left..format.right).step_by(2).map(move |x| (x, y)))
                     .filter(|&(x, y)| GetPixel(memory, x, y) == fill)

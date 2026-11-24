@@ -39,7 +39,7 @@ thread_local! {
     static APPLYING_FRAME: Cell<bool> = const { Cell::new(false) };
     static PROMPT_ROWS: RefCell<Option<PromptRows>> = const { RefCell::new(None) };
     static PROMPT_HOVER: Cell<Option<(H, i32, i32)>> = const { Cell::new(None) };
-    static PROMPT_COPY_PRESSED: Cell<Option<(H, usize)>> = const { Cell::new(None) };
+    static COPY_PRESSED: Cell<Option<(H, MessageCopy)>> = const { Cell::new(None) };
     static MARGIN_PRESSED: Cell<H> = const { Cell::new(0) };
 }
 
@@ -498,7 +498,24 @@ fn inside(rect: RECT, point: POINT) -> bool {
 }
 
 pub(super) unsafe fn copy_button(edit: H, point: POINT) -> Option<RECT> {
-    copy_target(edit, point).map(|(bounds, _)| bounds)
+    message_copy_target(edit, point).map(|(bounds, _)| bounds)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessageCopy {
+    Prompt(usize),
+    Reply(usize),
+}
+
+unsafe fn message_copy_target(edit: H, point: POINT) -> Option<(RECT, MessageCopy)> {
+    if let Some((bounds, prompt)) = copy_target(edit, point) {
+        return Some((bounds, MessageCopy::Prompt(prompt)));
+    }
+    if has_reply_buttons(edit) {
+        return document::reply_copy_target(edit, point)
+            .map(|(bounds, reply)| (bounds, MessageCopy::Reply(reply)));
+    }
+    None
 }
 
 pub(super) unsafe fn copy_target(edit: H, point: POINT) -> Option<(RECT, usize)> {
@@ -670,14 +687,21 @@ impl ReadingPosition {
 }
 const ROUND_PROMPTS: &str = "CodexLiteRoundPrompts";
 const CODE_BUTTONS: &str = "CodexLiteCodeButtons";
+const REPLY_BUTTONS: &str = "CodexLiteReplyButtons";
 
-pub unsafe fn code_buttons(edit: H, enabled: bool) {
-    let key = wide(CODE_BUTTONS);
-    if enabled {
-        SetPropW(edit, key.as_ptr(), 1);
-    } else {
-        RemovePropW(edit, key.as_ptr());
+pub unsafe fn transcript_buttons(edit: H, code: bool, reply: bool) {
+    for (name, enabled) in [(CODE_BUTTONS, code), (REPLY_BUTTONS, reply)] {
+        let key = wide(name);
+        if enabled {
+            SetPropW(edit, key.as_ptr(), 1);
+        } else {
+            RemovePropW(edit, key.as_ptr());
+        }
     }
+}
+
+unsafe fn has_reply_buttons(edit: H) -> bool {
+    GetPropW(edit, wide(REPLY_BUTTONS).as_ptr()) != 0
 }
 
 unsafe fn has_code_buttons(edit: H) -> bool {
@@ -827,7 +851,7 @@ pub unsafe fn sync(edit: H) {
         return;
     }
     if GetWindowLongPtrW(edit, GWL_STYLE) & WS_VISIBLE as isize == 0
-        || !(theme::has_background() || rounds_prompts(edit))
+        || !(theme::has_background() || rounds_prompts(edit) || has_reply_buttons(edit))
     {
         if GetWindowLongPtrW(overlay, GWL_STYLE) & WS_VISIBLE as isize != 0 {
             ShowWindow(overlay, SW_HIDE);
@@ -887,7 +911,7 @@ unsafe fn composite(edit: H, target: H, dc: HDC) {
     let wallpaper = theme::has_background();
     if !rounded && !wallpaper {
         SendMessageW(edit, PRINT_TEXT, dc as usize, 0);
-        paint_code_buttons(edit, dc, r);
+        paint_transcript_overlays(edit, dc, r, false);
         return;
     }
     let foreground_dc = CreateCompatibleDC(dc);
@@ -984,11 +1008,11 @@ unsafe fn paint_transcript_overlays(edit: H, dc: HDC, r: RECT, rounded: bool) {
     paint_code_buttons(edit, dc, r);
     if rounded {
         draw_prompt_images(edit, dc, r);
-        if let Some((_, x, y)) = PROMPT_HOVER.get().filter(|(window, ..)| *window == edit) {
-            let point = POINT { x, y };
-            if let Some(button) = copy_button(edit, point) {
-                appearance::draw_prompt_copy(dc, button, inside(button, point));
-            }
+    }
+    if let Some((_, x, y)) = PROMPT_HOVER.get().filter(|(window, ..)| *window == edit) {
+        let point = POINT { x, y };
+        if let Some(button) = copy_button(edit, point) {
+            appearance::draw_prompt_copy(dc, button, inside(button, point));
         }
     }
 }
@@ -1071,7 +1095,7 @@ unsafe extern "system" fn edit_proc(
         stop_motion(h);
         stop_autoscroll(h);
         PROMPT_HOVER.set(None);
-        PROMPT_COPY_PRESSED.set(None);
+        COPY_PRESSED.set(None);
         if MARGIN_PRESSED.get() == h {
             MARGIN_PRESSED.set(0);
         }
@@ -1084,8 +1108,15 @@ unsafe extern "system" fn edit_proc(
     if m == WM_MOUSELEAVE || (m == WM_SHOWWINDOW && w == 0) {
         prompt_hover(h, overlay, None);
     }
-    if m == WM_CAPTURECHANGED && PROMPT_COPY_PRESSED.get().is_some_and(|(edit, _)| edit == h) {
-        PROMPT_COPY_PRESSED.set(None);
+    if matches!(
+        m,
+        WM_CAPTURECHANGED | WM_CANCELMODE | document::EM_SETTEXTEX
+    ) && COPY_PRESSED.get().is_some_and(|(edit, _)| edit == h)
+    {
+        COPY_PRESSED.set(None);
+        if m != WM_CAPTURECHANGED && GetCapture() == h {
+            ReleaseCapture();
+        }
     }
     if matches!(m, WM_CAPTURECHANGED | WM_CANCELMODE) && MARGIN_PRESSED.get() == h {
         MARGIN_PRESSED.set(0);
@@ -1108,22 +1139,26 @@ unsafe extern "system" fn edit_proc(
             x: l as i16 as i32,
             y: (l >> 16) as i16 as i32,
         };
-        let hit = copy_target(h, point)
+        let hit = message_copy_target(h, point)
             .filter(|(button, _)| inside(*button, point))
             .map(|(_, index)| index);
         if m == WM_LBUTTONDOWN && PROMPT_HOVER.get().is_some_and(|(edit, ..)| edit == h) {
             if let Some(index) = hit {
-                PROMPT_COPY_PRESSED.set(Some((h, index)));
+                COPY_PRESSED.set(Some((h, index)));
                 SetCapture(h);
                 return 0;
             }
         }
         if m == WM_LBUTTONUP {
-            if let Some((_, index)) = PROMPT_COPY_PRESSED.get().filter(|(edit, _)| *edit == h) {
-                PROMPT_COPY_PRESSED.set(None);
+            if let Some((_, index)) = COPY_PRESSED.get().filter(|(edit, _)| *edit == h) {
+                COPY_PRESSED.set(None);
                 ReleaseCapture();
                 if hit == Some(index) {
-                    SendMessageW(GetParent(h), COPY_PROMPT_AT, index, h);
+                    let (command, index) = match index {
+                        MessageCopy::Prompt(index) => (COPY_PROMPT_AT, index),
+                        MessageCopy::Reply(index) => (INLINE_ACTION_AT, index),
+                    };
+                    SendMessageW(GetParent(h), command, index, h);
                 }
                 return 0;
             }
@@ -1215,12 +1250,16 @@ unsafe extern "system" fn edit_proc(
     if m == PRINT_TEXT {
         return DefSubclassProc(h, WM_PRINTCLIENT, w, PRF_CLIENT as isize);
     }
-    if m == WM_PRINTCLIENT && (theme::has_background() || rounds_prompts(h) || has_code_buttons(h))
+    if m == WM_PRINTCLIENT
+        && (theme::has_background()
+            || rounds_prompts(h)
+            || has_code_buttons(h)
+            || has_reply_buttons(h))
     {
         composite(h, h, w as HDC);
         return 0;
     }
-    if m == WM_PAINT && (rounds_prompts(h) || has_code_buttons(h)) {
+    if m == WM_PAINT && (rounds_prompts(h) || has_code_buttons(h) || has_reply_buttons(h)) {
         // Keep exposed pixels consistent when a Settings pane or a resize
         // briefly uncovers the Rich Edit behind the transcript overlay.
         let mut paint: PAINTSTRUCT = zeroed();
@@ -1255,7 +1294,7 @@ unsafe extern "system" fn edit_proc(
                 PostMessageW(GetParent(h), INLINE_ACTION_AT, target.action, h);
             }
         } else {
-            if rounds_prompts(h) {
+            if rounds_prompts(h) || has_reply_buttons(h) {
                 prompt_hover(h, overlay, Some(point));
             }
             inline_hover(h, overlay, work);

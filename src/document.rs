@@ -109,11 +109,15 @@ const IMAGE_MARKER: u16 = 0xe014;
 const IMAGE_END: u16 = 0xe015;
 const CODE_COPY_MARKER: u16 = 0xe016;
 const CODE_SAVE_MARKER: u16 = 0xe017;
+const REPLY_START: u16 = 0xe018;
+const REPLY_COPY: u16 = 0xe019;
+const REPLY_END: u16 = 0xe01a;
 const CODE_ACTION_SPACES: usize = 5;
 #[derive(Clone)]
 pub enum Action {
     ToggleWork(String),
     CopyCode(String),
+    CopyReply(String),
     SaveCode { code: String, language: String },
     OpenLink(String),
     OpenPath(std::path::PathBuf),
@@ -139,6 +143,96 @@ struct TextRange {
     first: i32,
     last: i32,
     buffer: *mut u16,
+}
+
+unsafe fn find_marker(edit: H, marker: u16, from: i32, forward: bool) -> Option<i32> {
+    use windows::{
+        core::PCWSTR,
+        Win32::UI::Controls::RichEdit::{CHARRANGE, EM_FINDTEXTEXW, FINDTEXTEXW},
+    };
+    let marker = [marker, 0];
+    let mut query = FINDTEXTEXW {
+        chrg: CHARRANGE {
+            cpMin: from,
+            cpMax: if forward { -1 } else { 0 },
+        },
+        lpstrText: PCWSTR(marker.as_ptr()),
+        ..Default::default()
+    };
+    let result = SendMessageW(
+        edit,
+        EM_FINDTEXTEXW,
+        usize::from(forward),
+        &mut query as *mut _ as isize,
+    );
+    i32::try_from(result).ok().filter(|&position| position >= 0)
+}
+
+pub(super) unsafe fn reply_copy_target(edit: H, point: POINT) -> Option<(RECT, usize)> {
+    use windows::Win32::UI::Controls::RichEdit::EM_GETTEXTRANGE;
+    let mut column: RECT = zeroed();
+    SendMessageW(edit, EM_GETRECT, 0, &mut column as *mut _ as isize);
+    if point.x < column.left || point.x >= column.right {
+        return None;
+    }
+    let character = i32::try_from(SendMessageW(
+        edit,
+        EM_CHARFROMPOS,
+        0,
+        &point as *const _ as isize,
+    ))
+    .ok()?;
+    let mut client: RECT = zeroed();
+    GetClientRect(edit, &mut client);
+    let position_y = |index: i32| {
+        let mut position: POINT = zeroed();
+        SendMessageW(
+            edit,
+            EM_POSFROMCHAR,
+            &mut position as *mut _ as usize,
+            index as isize,
+        );
+        position.y
+    };
+    let bounds = |footer| {
+        let top = position_y(footer) + PROMPT_COPY_GAP;
+        RECT {
+            left: column.left,
+            right: column.left + PROMPT_COPY_WIDTH,
+            top,
+            bottom: top + PROMPT_COPY_HEIGHT,
+        }
+    };
+    // The caret can fall just past the hidden marker when the pointer is on
+    // the footer itself. Keep the footer clickable in that case.
+    let last = find_marker(edit, REPLY_COPY, character.saturating_add(1), false);
+    let footer = if let Some(last) = last.filter(|&last| {
+        let rect = bounds(last);
+        point.x < rect.right && (rect.top - PROMPT_COPY_GAP..rect.bottom).contains(&point.y)
+    }) {
+        last
+    } else {
+        let next = find_marker(edit, REPLY_COPY, character.max(0), true)?;
+        let start = find_marker(edit, REPLY_START, next, false)?;
+        if character < start || point.y < position_y(start) || point.y >= bounds(next).bottom {
+            return None;
+        }
+        next
+    };
+    let rect = bounds(footer);
+    if rect.top < client.top || rect.bottom > client.bottom {
+        return None;
+    }
+    let mut buffer = [0u16; 24];
+    let range = TextRange {
+        first: footer + 1,
+        last: footer + 23,
+        buffer: buffer.as_mut_ptr(),
+    };
+    SendMessageW(edit, EM_GETTEXTRANGE, 0, &range as *const _ as isize);
+    let end = buffer.iter().position(|&unit| unit == REPLY_END)?;
+    let index = String::from_utf16(&buffer[..end]).ok()?.parse().ok()?;
+    Some((rect, index))
 }
 
 pub unsafe fn prompt_at(edit: H, point: POINT) -> Option<usize> {
@@ -1545,6 +1639,7 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
     let mut prompts_without_copy = Vec::new();
     let copy_space = twips(PROMPT_COPY_GAP + PROMPT_COPY_HEIGHT + 4);
     let mut previous_has_copy = false;
+    let mut previous_reply_copy = false;
     for (i, (id, speaker, body)) in history
         .messages
         .iter()
@@ -1552,7 +1647,7 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
         .enumerate()
     {
         let work = history.work.get(id);
-        if i != 0 {
+        if i != 0 && !previous_reply_copy {
             let gap = if work.is_some() {
                 44
             } else if speaker == "You" {
@@ -1568,6 +1663,7 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
             }
         }
         previous_has_copy = false;
+        previous_reply_copy = false;
         if speaker == "You" {
             let body = body.trim_end_matches(['\r', '\n', '\t', ' ']);
             let pictures = history
@@ -1688,6 +1784,14 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
             out.push_str(r"\cell\row ");
             prompt_index += 1;
         } else {
+            let reply = heartbeat_message(body).unwrap_or(body);
+            let copy_reply = speaker == "Codex" && !reply.trim().is_empty();
+            if copy_reply {
+                let _ = write!(
+                    out,
+                    r"\pard\ql\sl-1\slmult0\f0\fs2 {{\v\u{REPLY_START}?}}\~\par\pard "
+                );
+            }
             if let Some(summary) = work {
                 let _ = write!(out, r"\pard\ql\f0\fs{} ", content.saturating_sub(2));
                 let action = actions.len();
@@ -1743,6 +1847,15 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
                 },
             );
             question_card(&mut out, &mut actions, history, id, content);
+            if copy_reply {
+                let action = actions.len();
+                actions.push(Action::CopyReply(reply.to_owned()));
+                let _ = write!(
+                    out,
+                    r"\pard\ql\sl-{copy_space}\slmult0\f0\fs2 {{\v\u{REPLY_COPY}?{action}\u{REPLY_END}?}}\~\par\pard "
+                );
+                previous_reply_copy = true;
+            }
         }
     }
     if previous_has_copy {
