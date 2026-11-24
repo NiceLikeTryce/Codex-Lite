@@ -526,6 +526,22 @@ struct SidebarMotion {
     from: i32,
     transcript_width: i32,
     begin: std::time::Instant,
+    added_buffering: bool,
+}
+
+unsafe fn sidebar_buffering(window: H, enable: bool) -> bool {
+    let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    let flag = WS_EX_COMPOSITED as isize;
+    let next = if enable { style | flag } else { style & !flag };
+    if next == style {
+        return false;
+    }
+    SetWindowLongPtrW(window, GWL_EXSTYLE, next);
+    SetWindowPos(
+        window, 0, 0, 0, 0, 0,
+        SWP_NOREDRAW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    true
 }
 
 struct App {
@@ -1168,17 +1184,6 @@ impl App {
         GetWindowRect(self.input, &mut previous_editor);
         MapWindowPoints(0, self.w, (&mut previous_editor as *mut RECT).cast(), 2);
         if full {
-            for control in [
-                self.sidebar,
-                self.search,
-                self.list,
-                self.project_label,
-                self.usage,
-            ] {
-                if (GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE as isize != 0) == collapsed {
-                    ShowWindow(control, if collapsed { SW_HIDE } else { SW_SHOWNA });
-                }
-            }
             let toggle = self.btn(SIDEBAR_TOGGLE);
             let caption = if collapsed {
                 "Expand chat list"
@@ -1231,7 +1236,6 @@ impl App {
                 );
             } else {
                 mv(self.btn(OPTIONS), 10, h - 42, 34, 34);
-                ShowWindow(self.btn(MORE), SW_HIDE);
             }
             let notice_width = if self.question_panel.notice_visible() {
                 164
@@ -1329,20 +1333,39 @@ impl App {
                 SetWindowPos(control, 0, x, y, width, height, flags);
             }
         }
+        if full {
+            // Reveal children only after their new positions are in place.
+            for (control, visible) in [
+                (self.sidebar, !collapsed),
+                (self.search, !collapsed),
+                (self.list, !collapsed),
+                (self.project_label, !collapsed),
+                (self.usage, !collapsed),
+                (self.btn(MORE), !collapsed && self.cursor.is_some()),
+            ] {
+                if (GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE as isize != 0) != visible {
+                    SetWindowPos(
+                        control, 0, 0, 0, 0, 0,
+                        SWP_NOREDRAW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+                            | if visible { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW },
+                    );
+                }
+            }
+        }
         self.question_panel.place(x, width, h - 40, question_height);
         appearance::reading_column(self.output, x + 1 - side, width - 2);
         appearance::reading_column(self.input, 0, width - 2);
         anchor.restore(self.output);
         surface::sync(self.output);
         appearance::raise_sidebar_toggle(self.w);
-        if full {
+        if full && !animating {
             RedrawWindow(
                 self.w,
                 std::ptr::null(),
                 0,
-                RDW_INVALIDATE | RDW_ALLCHILDREN | if animating { 0 } else { RDW_ERASE },
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE,
             );
-        } else {
+        } else if !full {
             let dirty = RECT {
                 left: side,
                 right: w,
@@ -1848,7 +1871,9 @@ impl App {
                     _ => true,
                 };
                 let visible = match *id {
-                    MORE => self.cursor.is_some() && !appearance::sidebar_collapsed(self.w),
+                    MORE => self.cursor.is_some()
+                        && appearance::sidebar_motion_width(self.w)
+                            .map_or_else(|| !appearance::sidebar_collapsed(self.w), |width| width > 0),
                     STOP => !asking && self.busy,
                     SEND => !asking && !self.busy,
                     PLUS | MODEL => !asking,
@@ -2435,9 +2460,12 @@ impl App {
             || SetTimer(self.w, SIDEBAR_MOTION_TIMER, 15, None) == 0
         {
             KillTimer(self.w, SIDEBAR_MOTION_TIMER);
-            self.sidebar_motion = None;
+            let motion = self.sidebar_motion.take();
             appearance::set_sidebar_motion_width(self.w, None);
             self.resize();
+            if motion.is_some_and(|motion| motion.added_buffering) {
+                sidebar_buffering(self.w, false);
+            }
             return;
         }
         let mut format: RECT = zeroed();
@@ -2446,10 +2474,15 @@ impl App {
             .sidebar_motion
             .as_ref()
             .map_or(format.right - format.left, |motion| motion.transcript_width);
+        let added_buffering = self.sidebar_motion.as_ref().map_or_else(
+            || sidebar_buffering(self.w, true),
+            |motion| motion.added_buffering,
+        );
         self.sidebar_motion = Some(SidebarMotion {
             from,
             transcript_width,
             begin: std::time::Instant::now(),
+            added_buffering,
         });
         appearance::set_sidebar_motion_width(self.w, Some(from));
     }
@@ -2471,14 +2504,13 @@ impl App {
         let easing = progress * progress * (3.0 - 2.0 * progress);
         let width = (motion.from as f64 + (target - motion.from) as f64 * easing).round() as i32;
         let previous_width = motion.transcript_width;
-        if appearance::sidebar_motion_width(self.w) != Some(width) {
+        let added_buffering = motion.added_buffering;
+        let moved = appearance::sidebar_motion_width(self.w) != Some(width);
+        if moved {
             appearance::set_sidebar_motion_width(self.w, Some(width));
             self.layout();
         }
         if progress == 1.0 {
-            KillTimer(self.w, SIDEBAR_MOTION_TIMER);
-            self.sidebar_motion = None;
-            appearance::set_sidebar_motion_width(self.w, None);
             if self.settings.is_none() {
                 self.resize_composer();
                 let mut format: RECT = zeroed();
@@ -2488,6 +2520,22 @@ impl App {
                     && format.right - format.left != previous_width;
             }
             self.render();
+        }
+        if moved || progress == 1.0 {
+            RedrawWindow(
+                self.w,
+                std::ptr::null(),
+                0,
+                RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+        }
+        if progress == 1.0 {
+            KillTimer(self.w, SIDEBAR_MOTION_TIMER);
+            self.sidebar_motion = None;
+            appearance::set_sidebar_motion_width(self.w, None);
+            if added_buffering {
+                sidebar_buffering(self.w, false);
+            }
         }
     }
 
@@ -6589,6 +6637,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             app.rows = (0..32)
                 .map(|i| (format!("chat-{i}"), format!("Example chat {i}")))
                 .collect();
+            app.cursor = Some("more-chats".into());
             app.rebuild_list();
             app.history
                 .update("prompt", "You", "A prompt with a painted bubble.", false);
@@ -6624,6 +6673,8 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 toggle
             );
             app.action(SIDEBAR_TOGGLE, 0);
+            let buffered = || GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_COMPOSITED as isize != 0;
+            assert!(buffered());
             let begin = app
                 .sidebar_motion
                 .as_ref()
@@ -6633,8 +6684,11 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             let midpoint = appearance::chat_sidebar_width(window, client.right);
             assert!((1..appearance::sidebar_width(client.right)).contains(&midpoint));
             assert!(position(app.input).left < expanded_input.left);
+            assert_ne!(IsWindowVisible(app.btn(MORE)), 0);
+            assert!(buffered());
             app.animate_sidebar(begin + std::time::Duration::from_millis(SIDEBAR_MOTION_MS));
             assert!(appearance::sidebar_collapsed(window));
+            assert!(!buffered());
             assert_eq!(text(toggle), "Expand chat list");
             assert_eq!(IsWindowVisible(app.list), 0);
             assert_ne!(IsWindowVisible(app.btn(OPTIONS)), 0);
@@ -6667,7 +6721,14 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             assert!(resume::load(&file).sidebar_collapsed);
             app.action(SIDEBAR_TOGGLE, 0);
             let begin = app.sidebar_motion.as_ref().unwrap().begin;
+            assert_eq!(IsWindowVisible(app.list), 0);
+            assert_eq!(IsWindowVisible(app.btn(MORE)), 0);
+            app.animate_sidebar(begin + std::time::Duration::from_millis(SIDEBAR_MOTION_MS / 2));
+            assert_ne!(IsWindowVisible(app.list), 0);
+            assert_ne!(IsWindowVisible(app.btn(MORE)), 0);
+            assert!(buffered());
             app.animate_sidebar(begin + std::time::Duration::from_millis(SIDEBAR_MOTION_MS));
+            assert!(!buffered());
             assert_ne!(IsWindowVisible(app.list), 0);
             let expanded = position(app.input);
             assert_eq!(

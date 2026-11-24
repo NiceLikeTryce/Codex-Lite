@@ -246,6 +246,11 @@ unsafe fn sync(h: H, scroll: bool, hover_event: Option<bool>) {
     }
     let sidebar = is_sidebar(h);
     let parent = GetParent(h);
+    let quiet = if appearance::sidebar_motion_width(parent).is_some() {
+        SWP_NOREDRAW
+    } else {
+        0
+    };
     let geometry = if IsWindowVisible(h) == 0 {
         None
     } else if sidebar {
@@ -285,7 +290,24 @@ unsafe fn sync(h: H, scroll: bool, hover_event: Option<bool>) {
                 }
             });
             KillTimer(old.overlay, TIMER);
-            ShowWindow(old.overlay, SW_HIDE);
+            if quiet != 0 {
+                SetWindowPos(
+                    old.overlay,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | SWP_HIDEWINDOW
+                        | quiet,
+                );
+            } else {
+                ShowWindow(old.overlay, SW_HIDE);
+            }
         }
         return;
     };
@@ -317,6 +339,7 @@ unsafe fn sync(h: H, scroll: bool, hover_event: Option<bool>) {
             bounds[2],
             bounds[3],
             SWP_NOACTIVATE
+                | quiet
                 | if !sidebar || old.opacity > 0 {
                     SWP_SHOWWINDOW
                 } else {

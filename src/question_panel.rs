@@ -183,6 +183,8 @@ impl Panel {
     }
 
     pub unsafe fn place(&self, left: i32, width: i32, bottom: i32, height: i32) {
+        let quiet = appearance::sidebar_motion_width(GetParent(self.window)).is_some();
+        let flags = SWP_NOACTIVATE | if quiet { SWP_NOREDRAW } else { 0 };
         if self.visible() {
             let mut before: RECT = zeroed();
             GetClientRect(self.window, &mut before);
@@ -193,13 +195,13 @@ impl Panel {
                 bottom - height,
                 width,
                 height,
-                SWP_NOACTIVATE,
+                flags,
             );
             if placed != 0 && (before.right, before.bottom) != (width, height) {
                 let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.window).max(96);
                 let diameter = (2 * CORNER_RADIUS * dpi as i32 / 96).min(width).min(height);
                 let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
-                if region != 0 && SetWindowRgn(self.window, region, 1) == 0 {
+                if region != 0 && SetWindowRgn(self.window, region, i32::from(!quiet)) == 0 {
                     DeleteObject(region);
                 }
             }
@@ -212,7 +214,7 @@ impl Panel {
                 49,
                 154,
                 32,
-                SWP_NOACTIVATE,
+                flags,
             );
         }
     }
