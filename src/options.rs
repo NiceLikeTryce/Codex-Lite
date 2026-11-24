@@ -65,7 +65,6 @@ const CODE_SIZE: i32 = 2253;
 const NOTIFICATIONS: i32 = 2254;
 const NOTIFICATION_SECTION: i32 = 2320;
 const POINTER_CURSORS: i32 = 2321;
-const SHOW_PREDICTIONS: i32 = 2341;
 const USAGE_AUTO: i32 = 2322;
 const ACCOUNT_PROFILE: i32 = 2323;
 const ACCOUNT_USAGE: i32 = 2324;
@@ -749,7 +748,6 @@ unsafe fn read_selections(h: H, s: &mut Settings) {
     s.client.notification_sound = theme::NotificationSound::from_index(read(NOTIFICATION_SOUND));
     s.client.close_to_tray = read(CLOSE_TO_TRAY) == 1;
     s.client.pointer_cursors = read(POINTER_CURSORS) == 1;
-    s.client.show_predictions = read(SHOW_PREDICTIONS) == 1;
     s.auto_usage = read(USAGE_AUTO) == 1;
     s.startup = (read(MODE).min(2)) as u32;
 }
@@ -781,7 +779,6 @@ unsafe fn sync(h: H, s: &Settings) {
         (NOTIFICATION_SOUND, s.client.notification_sound as usize),
         (CLOSE_TO_TRAY, s.client.close_to_tray as usize),
         (POINTER_CURSORS, s.client.pointer_cursors as usize),
-        (SHOW_PREDICTIONS, s.client.show_predictions as usize),
         (USAGE_AUTO, s.auto_usage as usize),
     ] {
         select_choice(h, id, selection);
@@ -1019,23 +1016,17 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             ),
             (UI_FACE, "UI font", 120, &theme::FontFamily::NAMES),
             (UI_SIZE, "UI font size", 145, ui_size_labels.as_slice()),
-            (
-                SHOW_PREDICTIONS,
-                "Show predictions",
-                170,
-                &["Off", "On"][..],
-            ),
-            (CODE_SIZE, "Code font size", 195, size_labels.as_slice()),
+            (CODE_SIZE, "Code font size", 170, size_labels.as_slice()),
             (
                 USAGE_AUTO,
                 "Auto-refresh usage",
-                220,
+                195,
                 &["Off", "Every 5 minutes"][..],
             ),
             (
                 MODE,
                 "Start with Windows",
-                245,
+                220,
                 &[
                     "Off",
                     "Open normally at sign-in",
@@ -1046,32 +1037,32 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             setting_choice(id, title, y, choices);
         }
 
-        setting_label("Default workspace", 270);
-        button_at("", DEFAULT_WORKSPACE, 419, 270, 255, 24);
-        setting_label("App data folder", 295);
-        button_at("", DATA_DIRECTORY, 419, 295, 255, 24);
+        setting_label("Default workspace", 245);
+        button_at("", DEFAULT_WORKSPACE, 419, 245, 255, 24);
+        setting_label("App data folder", 270);
+        button_at("", DATA_DIRECTORY, 419, 270, 255, 24);
         make(
             "STATIC",
             "App data folder changes apply after restart.",
             SS_NOPREFIX | SS_CENTERIMAGE,
             WORKSPACE_NOTE,
             216,
-            324,
+            299,
             510,
             24,
         );
-        button_at("Check for updates", updates::BUTTON, 419, 359, 255, 24);
+        button_at("Check for updates", updates::BUTTON, 419, 334, 255, 24);
         make(
             "STATIC",
             "",
             SS_NOPREFIX,
             updates::STATUS,
             216,
-            384,
+            359,
             458,
             19,
         );
-        button_at("Restart App", RESTART_BUTTON, 419, 404, 255, 24);
+        button_at("Restart App", RESTART_BUTTON, 419, 379, 255, 24);
 
         group.set(MODELS as isize);
         heading("Models");
@@ -2152,7 +2143,6 @@ mod tests {
                 CONTENT_SIZE,
                 UI_FACE,
                 UI_SIZE,
-                SHOW_PREDICTIONS,
                 CODE_SIZE,
                 USAGE_AUTO,
                 MODE,

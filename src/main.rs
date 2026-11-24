@@ -19,7 +19,6 @@ mod options;
 mod order;
 mod paths;
 mod personal;
-mod prediction;
 mod question_panel;
 mod questions;
 mod remote;
@@ -198,7 +197,6 @@ impl ActivityItem {
 #[derive(Default)]
 struct History {
     messages: Vec<(String, String, String)>,
-    latest_turn_completed: bool,
     patches: Vec<(String, String)>,
     shown: usize,
     work: HashMap<String, WorkSummary>,
@@ -301,7 +299,6 @@ impl History {
         }
     }
     fn begin_turn(&mut self) {
-        self.latest_turn_completed = false;
         self.current_work.clear();
         self.turn_started = Some(std::time::Instant::now());
         self.compacting = false;
@@ -321,7 +318,6 @@ impl History {
         }
     }
     fn complete_turn(&mut self, turn: &Value) {
-        self.latest_turn_completed = strv(turn, "status") == "completed";
         self.compacting = false;
         let mut items: Vec<_> = entries(&turn["items"])
             .filter_map(ActivityItem::read)
@@ -396,7 +392,6 @@ impl History {
             ..Default::default()
         };
         for turn in turns {
-            h.latest_turn_completed = false;
             for item in entries(&turn["items"]) {
                 h.item(item)
             }
@@ -1819,9 +1814,6 @@ impl App {
     fn controls(&mut self) {
         unsafe {
             self.resize_composer();
-            if !self.extra.draft.items.is_empty() {
-                prediction::clear(self.input);
-            }
         }
         self.refresh_sleep_policy();
         self.refresh_context();
@@ -1949,21 +1941,6 @@ impl App {
             if self.extra.scheduled_window && !self.busy {
                 self.finish_scheduled_run("Could not start this task");
             }
-        } else {
-            self.offer_prediction();
-        }
-    }
-
-    fn offer_prediction(&self) {
-        if !self.selected.is_empty()
-            && !self.busy
-            && !self.loading
-            && !self.extra.scheduled_window
-            && self.extra.draft.items.is_empty()
-            && self.queued_count() == 0
-            && !self.question_panel.visible()
-        {
-            unsafe { prediction::offer(self.input, &self.history) };
         }
     }
 
@@ -2094,7 +2071,6 @@ impl App {
             return;
         }
         let cleared_next = self.completed_chats.remove(&id);
-        unsafe { prediction::forget(self.input) };
         self.cancel_writer_retry();
         self.show_steer_feedback("");
         self.initial_list = false;
@@ -3360,7 +3336,6 @@ impl App {
         }
         match method {
             "turn/started" => {
-                unsafe { prediction::clear(self.input) };
                 self.live_turn = strv(&p["turn"], "id").into();
                 self.live_diff.clear();
                 self.history.begin_turn();
@@ -3408,7 +3383,6 @@ impl App {
                     self.rebuild_list();
                     return;
                 }
-                self.offer_prediction();
                 if std::mem::take(&mut self.resumed) {
                     self.req(
                         Pending::Release,
@@ -4060,11 +4034,6 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                         frame::refresh(w);
                         app.render();
                         app.layout();
-                        if theme::client(|client| client.show_predictions) {
-                            app.offer_prediction();
-                        } else {
-                            prediction::forget(app.input);
-                        }
                         RedrawWindow(
                             pane,
                             std::ptr::null(),
@@ -4555,9 +4524,6 @@ fn main() {
                         }
                     }),
                     SIDEBAR_SEARCH => set(m.hwnd, ""),
-                    INPUT_ID if prediction::suggestion(m.hwnd).is_some() => {
-                        prediction::dismiss(m.hwnd)
-                    }
                     _ => {
                         if APP.with(|slot| {
                             slot.borrow()
@@ -4620,24 +4586,6 @@ fn main() {
                 })
             {
                 PostMessageW(w, WM_COMMAND, SEND, 0);
-                continue;
-            }
-            if m.message == WM_KEYDOWN
-                && m.wParam == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB as usize
-                && GetKeyState(VK_SHIFT as i32) >= 0
-                && GetKeyState(VK_CONTROL as i32) >= 0
-                && GetKeyState(VK_MENU as i32) >= 0
-                && APP.with(|slot| {
-                    slot.borrow().as_ref().is_some_and(|app| {
-                        app.settings.is_none()
-                            && app.input == m.hwnd
-                            && app.extra.draft.items.is_empty()
-                            && !app.busy
-                            && !app.loading
-                    })
-                })
-                && prediction::accept(m.hwnd)
-            {
                 continue;
             }
             let page = APP.with(|slot| {

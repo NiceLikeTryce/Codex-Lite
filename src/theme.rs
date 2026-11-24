@@ -321,7 +321,6 @@ pub struct ClientSettings {
     pub notification_sound: NotificationSound,
     pub close_to_tray: bool,
     pub pointer_cursors: bool,
-    pub show_predictions: bool,
     pub shortcuts: shortcuts::Shortcuts,
 }
 impl Default for ClientSettings {
@@ -335,7 +334,6 @@ impl Default for ClientSettings {
             notification_sound: NotificationSound::Codex,
             close_to_tray: true,
             pointer_cursors: true,
-            show_predictions: true,
             shortcuts: shortcuts::Shortcuts::default(),
         }
     }
@@ -366,9 +364,6 @@ impl ClientSettings {
             pointer_cursors: value["pointerCursors"]
                 .as_bool()
                 .unwrap_or(defaults.pointer_cursors),
-            show_predictions: value["showPredictions"]
-                .as_bool()
-                .unwrap_or(defaults.show_predictions),
             shortcuts: defaults.shortcuts.stored(&value["shortcuts"]),
         }
     }
@@ -637,7 +632,7 @@ impl Settings {
                     "client": {"permissions":self.client.default_permissions,"uiFontSize":self.client.ui_font_size,"uiFontFamily":self.client.ui_face.name(),
                     "reduceMotion":self.client.reduce_motion,"permissionNotifications":self.client.permission_notifications,
                     "notificationSound":self.client.notification_sound.key(),"closeToTray":self.client.close_to_tray,"pointerCursors":self.client.pointer_cursors,
-                    "showPredictions":self.client.show_predictions,"shortcuts":self.client.shortcuts.labels()}}),
+                    "shortcuts":self.client.shortcuts.labels()}}),
             )?,
         )?;
         let old = launch_mode();
@@ -1092,8 +1087,6 @@ mod tests {
         let client = ClientSettings::read(&Value::Null);
         assert!(client.permission_notifications && client.close_to_tray);
         assert!(client.pointer_cursors);
-        assert!(client.show_predictions);
-        assert!(!ClientSettings::read(&json!({"showPredictions": false})).show_predictions);
         assert!(!ClientSettings::read(&json!({"pointerCursors": false})).pointer_cursors);
         assert_eq!(client.notification_sound, NotificationSound::Codex);
         assert_eq!(
@@ -1195,7 +1188,6 @@ mod tests {
             steer_followups: true,
         };
         s.client = ClientSettings {
-            show_predictions: false,
             default_permissions: 1,
             ui_font_size: 17,
             ui_face: FontFamily::from_index(1),
