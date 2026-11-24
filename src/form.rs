@@ -308,6 +308,62 @@ impl Confirmation<'_> {
     }
 }
 
+unsafe fn confirmation_text(
+    dialog: H,
+    text: &str,
+    font: isize,
+    left: i32,
+    top: i32,
+    width: i32,
+    max_height: i32,
+) -> i32 {
+    let field = control(
+        dialog,
+        "EDIT",
+        text,
+        WS_TABSTOP | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+        FIRST_INPUT as usize,
+        font,
+    );
+    MoveWindow(field, left, top, width, 38, 0);
+    let dc = GetDC(field);
+    let mut metrics: TEXTMETRICW = zeroed();
+    let previous = SelectObject(dc, font);
+    GetTextMetricsW(dc, &mut metrics);
+    SelectObject(dc, previous);
+    ReleaseDC(field, dc);
+    let lines = SendMessageW(field, EM_GETLINECOUNT, 0, 0).max(1) as i32;
+    let line_height = metrics.tmHeight.max(16) + metrics.tmExternalLeading;
+    let height = (lines.saturating_mul(line_height) + 8).clamp(38, max_height.max(38));
+    MoveWindow(field, left, top, width, height, 1);
+    windows_sys::Win32::UI::Shell::SetWindowSubclass(field, Some(confirmation_wheel), 146, 0);
+    height
+}
+
+unsafe extern "system" fn confirmation_wheel(
+    field: H,
+    message: u32,
+    w: usize,
+    l: isize,
+    id: usize,
+    remainder: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    if message == WM_MOUSEWHEEL {
+        let delta = (w >> 16) as i16 as isize + remainder as isize;
+        let lines = -(delta / 120) * 3;
+        if lines != 0 {
+            SendMessageW(field, EM_LINESCROLL, 0, lines);
+        }
+        SetWindowSubclass(field, Some(confirmation_wheel), id, (delta % 120) as usize);
+        return 0;
+    }
+    if message == WM_NCDESTROY {
+        RemoveWindowSubclass(field, Some(confirmation_wheel), id);
+    }
+    DefSubclassProc(field, message, w, l)
+}
+
 unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize) -> isize {
     match message {
         WM_INITDIALOG => {
@@ -339,6 +395,7 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
             if owner != 0 {
                 GetWindowRect(owner, &mut parent);
             }
+            let work_height = area.bottom - area.top;
             let buttons_y = if let Some(url) = content.url {
                 let label = control(
                     h,
@@ -349,16 +406,7 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
                     font,
                 );
                 MoveWindow(label, 22, 17, 466, 32, 1);
-                let field = control(
-                    h,
-                    "EDIT",
-                    url,
-                    WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
-                    FIRST_INPUT as usize,
-                    font,
-                );
-                MoveWindow(field, 22, 54, 458, 90, 1);
-                157
+                67 + confirmation_text(h, url, font, 22, 54, 458, work_height - 149)
             } else {
                 let icon = match content.icon {
                     MB_ICONERROR => IDI_ERROR,
@@ -391,31 +439,27 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
                 );
                 SelectObject(dc, previous);
                 ReleaseDC(h, dc);
-                let max_height = (area.bottom - area.top - 140).clamp(64, 390);
-                let height = (bounds.bottom + 8).clamp(38, max_height);
-                let label = if bounds.bottom + 8 > max_height || content.description.contains('\n')
+                let max_height = (work_height - 113).max(38);
+                let height = if bounds.bottom + 8 > max_height || content.description.contains('\n')
                 {
-                    control(
-                        h,
-                        "EDIT",
-                        content.description,
-                        WS_TABSTOP
-                            | WS_VSCROLL
-                            | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
-                        FIRST_INPUT as usize,
-                        font,
-                    )
+                    let text = content
+                        .description
+                        .replace("\r\n", "\n")
+                        .replace('\n', "\r\n");
+                    confirmation_text(h, &text, font, left, 19, width, max_height)
                 } else {
-                    control(
+                    let label = control(
                         h,
                         "STATIC",
                         content.description,
                         options::SS_NOPREFIX,
                         0,
                         font,
-                    )
+                    );
+                    let height = (bounds.bottom + 8).clamp(38, max_height);
+                    MoveWindow(label, left, 19, width, height, 1);
+                    height
                 };
-                MoveWindow(label, left, 19, width, height, 1);
                 31 + height
             };
             let accept = if content.dismiss.is_some() {
@@ -456,6 +500,20 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
         }
         WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             appearance::options_color(w as isize)
+        }
+        WM_MOUSEWHEEL if GetDlgItem(h, FIRST_INPUT) != 0 => {
+            let field = GetDlgItem(h, FIRST_INPUT);
+            let mut bounds: RECT = zeroed();
+            GetWindowRect(field, &mut bounds);
+            let point = POINT {
+                x: l as i16 as i32,
+                y: (l >> 16) as i16 as i32,
+            };
+            if PtInRect(&bounds, point) != 0 {
+                SendMessageW(field, message, w, l);
+                return 1;
+            }
+            0
         }
         WM_MEASUREITEM if l != 0 && chatmenu::measure(h, l) => 1,
         WM_DRAWITEM if l != 0 => {
@@ -594,7 +652,13 @@ fn link_confirmation_preserves_the_destination_and_requires_yes() {
                 && text(no) == "No"
                 && text(yes) == "Yes"
                 && GetFocus() == no
-                && GetWindowLongPtrW(field, GWL_STYLE) & ES_READONLY as isize != 0;
+                && GetWindowLongPtrW(field, GWL_STYLE) & ES_READONLY as isize != 0
+                && GetWindowLongPtrW(field, GWL_STYLE)
+                    & (WS_BORDER | WS_VSCROLL | WS_HSCROLL) as isize
+                    == 0
+                && GetWindowLongPtrW(field, GWL_EXSTYLE)
+                    & (WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE) as isize
+                    == 0;
             probe.0
         });
         if btn == 0 {
@@ -613,6 +677,42 @@ fn link_confirmation_preserves_the_destination_and_requires_yes() {
         assert_eq!(confirm_link(0, &url), answer_id == IDYES);
         assert!(PROBE.with(|p| p.borrow().2));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn long_confirmation_scrolls_without_a_frame_or_scrollbars() {
+    thread_local! {
+        static PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    unsafe extern "system" fn inspect(_: H, _: u32, timer: usize, _: u32) {
+        KillTimer(0, timer);
+        let window = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow();
+        let field = GetDlgItem(window, FIRST_INPUT);
+        let before = SendMessageW(field, EM_GETFIRSTVISIBLELINE, 0, 0);
+        SendMessageW(field, WM_MOUSEWHEEL, usize::from((-120i16) as u16) << 16, 0);
+        let after = SendMessageW(field, EM_GETFIRSTVISIBLELINE, 0, 0);
+        PROBE.set(
+            field != 0
+                && GetWindowLongPtrW(field, GWL_STYLE)
+                    & (WS_BORDER | WS_VSCROLL | WS_HSCROLL) as isize
+                    == 0
+                && GetWindowLongPtrW(field, GWL_EXSTYLE)
+                    & (WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE) as isize
+                    == 0
+                && SendMessageW(field, EM_GETLINECOUNT, 0, 0) >= 240
+                && after > before
+                && GetFocus() == GetDlgItem(window, IDCANCEL),
+        );
+        SendMessageW(window, WM_CLOSE, 0, 0);
+    }
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect)) }, 0);
+    assert!(!confirm(
+        0,
+        &"Read this confirmation line.\n".repeat(240),
+        "Continue"
+    ));
+    assert!(PROBE.get());
 }
 
 #[cfg(test)]
