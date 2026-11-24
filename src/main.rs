@@ -6054,6 +6054,48 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
     }
 
     #[test]
+    fn content_hover_keeps_text_cursor_without_searching_the_transcript() {
+        unsafe extern "system" fn count_searches(
+            h: H, message: u32, w: usize, l: isize, _: usize, count: usize,
+        ) -> isize {
+            if message == windows::Win32::UI::Controls::RichEdit::EM_FINDTEXTEXW {
+                *(count as *mut usize) += 1;
+            }
+            windows_sys::Win32::UI::Shell::DefSubclassProc(h, message, w, l)
+        }
+        unsafe {
+            let window = make_resume_test_window();
+            let mut app = App::new(window, Server::launch(0).unwrap());
+            app.layout();
+            app.history.update("prompt", "You", "Example prompt", false);
+            app.history.update("reply", "Codex", "Plain reply text.", false);
+            app.render();
+            let reply = transcript_position(app.output, "Plain reply text.");
+            let mut searches = 0usize;
+            windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                app.output, Some(count_searches), 1, &mut searches as *mut _ as usize,
+            );
+            let before = SetCursor(LoadCursorW(0, IDC_WAIT));
+            let expected = LoadCursorW(0, IDC_IBEAM);
+            let mut cursors = Vec::new();
+            for x in reply.x + 2..reply.x + 14 {
+                let position = (x as isize & 0xffff) | ((reply.y + 3) as isize) << 16;
+                SendMessageW(app.output, WM_MOUSEMOVE, 0, position);
+                cursors.push(GetCursor());
+            }
+            SetCursor(LoadCursorW(0, IDC_WAIT));
+            let handled = SendMessageW(app.input, WM_SETCURSOR, app.input as usize, HTCLIENT as isize);
+            let input_cursor = GetCursor();
+            SetCursor(before);
+            DestroyWindow(window);
+            assert_eq!(searches, 0);
+            assert!(cursors.iter().all(|&cursor| cursor == expected));
+            assert_eq!(handled, 1);
+            assert_eq!(input_cursor, expected);
+        }
+    }
+
+    #[test]
     fn reply_copy_is_below_the_left_edge_and_keeps_the_full_reply() {
         unsafe extern "system" fn record_copy(
             h: H, message: u32, w: usize, l: isize, _: usize, data: usize,

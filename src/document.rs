@@ -145,37 +145,89 @@ struct TextRange {
     buffer: *mut u16,
 }
 
-unsafe fn find_marker(edit: H, marker: u16, from: i32, forward: bool) -> Option<i32> {
-    use windows::{
-        core::PCWSTR,
-        Win32::UI::Controls::RichEdit::{CHARRANGE, EM_FINDTEXTEXW, FINDTEXTEXW},
+#[derive(Default)]
+struct CopyMarkers {
+    prompts: Vec<(usize, usize)>,
+    replies: Vec<ReplyCopy>,
+}
+
+struct ReplyCopy {
+    start: usize,
+    footer: usize,
+    action: usize,
+}
+
+thread_local! {
+    static COPY_MARKERS: RefCell<HashMap<H, CopyMarkers>> = RefCell::new(HashMap::new());
+}
+
+pub(super) fn clear_copy_markers(edit: H) {
+    COPY_MARKERS.with(|markers| markers.borrow_mut().remove(&edit));
+}
+
+unsafe fn index_copy_markers(edit: H) {
+    use windows::Win32::UI::Controls::RichEdit::{
+        EM_GETTEXTEX, EM_GETTEXTLENGTHEX, GETTEXTEX, GETTEXTLENGTHEX, GTL_NUMCHARS, GTL_PRECISE,
+        GT_RAWTEXT,
     };
-    let marker = [marker, 0];
-    let mut query = FINDTEXTEXW {
-        chrg: CHARRANGE {
-            cpMin: from,
-            cpMax: if forward { -1 } else { 0 },
-        },
-        lpstrText: PCWSTR(marker.as_ptr()),
+    let query = GETTEXTLENGTHEX {
+        flags: GTL_NUMCHARS | GTL_PRECISE,
+        codepage: 1200,
+    };
+    let length = SendMessageW(edit, EM_GETTEXTLENGTHEX, &query as *const _ as usize, 0);
+    if length <= 0 || length >= (u32::MAX / 2) as isize {
+        return;
+    }
+    let mut raw = vec![0u16; length as usize + 1];
+    let query = GETTEXTEX {
+        cb: (raw.len() * 2) as u32,
+        flags: GT_RAWTEXT,
+        codepage: 1200,
         ..Default::default()
     };
-    let result = SendMessageW(
+    let actual = SendMessageW(
         edit,
-        EM_FINDTEXTEXW,
-        usize::from(forward),
-        &mut query as *mut _ as isize,
+        EM_GETTEXTEX,
+        &query as *const _ as usize,
+        raw.as_mut_ptr() as isize,
     );
-    i32::try_from(result).ok().filter(|&position| position >= 0)
+    let mut markers = CopyMarkers::default();
+    let mut start = None;
+    let read_index = |at: usize, end: u16| {
+        let tail = &raw[at + 1..];
+        let end = tail.iter().take(23).position(|unit| *unit == end)?;
+        String::from_utf16(&tail[..end]).ok()?.parse::<usize>().ok()
+    };
+    for (at, &unit) in raw.iter().take(actual.max(0) as usize).enumerate() {
+        match unit {
+            PROMPT_MARKER => {
+                if let Some(index) = read_index(at, PROMPT_END) {
+                    markers.prompts.push((at, index));
+                }
+            }
+            REPLY_START => start = Some(at),
+            REPLY_COPY => {
+                if let (Some(start), Some(action)) = (start.take(), read_index(at, REPLY_END)) {
+                    markers.replies.push(ReplyCopy {
+                        start,
+                        footer: at,
+                        action,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    COPY_MARKERS.with(|cache| cache.borrow_mut().insert(edit, markers));
 }
 
 pub(super) unsafe fn reply_copy_target(edit: H, point: POINT) -> Option<(RECT, usize)> {
-    use windows::Win32::UI::Controls::RichEdit::EM_GETTEXTRANGE;
     let mut column: RECT = zeroed();
     SendMessageW(edit, EM_GETRECT, 0, &mut column as *mut _ as isize);
     if point.x < column.left || point.x >= column.right {
         return None;
     }
-    let character = i32::try_from(SendMessageW(
+    let character = usize::try_from(SendMessageW(
         edit,
         EM_CHARFROMPOS,
         0,
@@ -184,7 +236,7 @@ pub(super) unsafe fn reply_copy_target(edit: H, point: POINT) -> Option<(RECT, u
     .ok()?;
     let mut client: RECT = zeroed();
     GetClientRect(edit, &mut client);
-    let position_y = |index: i32| {
+    let position_y = |index: usize| {
         let mut position: POINT = zeroed();
         SendMessageW(
             edit,
@@ -203,74 +255,47 @@ pub(super) unsafe fn reply_copy_target(edit: H, point: POINT) -> Option<(RECT, u
             bottom: top + PROMPT_COPY_HEIGHT,
         }
     };
-    // The caret can fall just past the hidden marker when the pointer is on
-    // the footer itself. Keep the footer clickable in that case.
-    let last = find_marker(edit, REPLY_COPY, character.saturating_add(1), false);
-    let footer = if let Some(last) = last.filter(|&last| {
-        let rect = bounds(last);
-        point.x < rect.right && (rect.top - PROMPT_COPY_GAP..rect.bottom).contains(&point.y)
-    }) {
-        last
-    } else {
-        let next = find_marker(edit, REPLY_COPY, character.max(0), true)?;
-        let start = find_marker(edit, REPLY_START, next, false)?;
-        if character < start || point.y < position_y(start) || point.y >= bounds(next).bottom {
-            return None;
+    COPY_MARKERS.with(|markers| {
+        let markers = markers.borrow();
+        let replies = &markers.get(&edit)?.replies;
+        let next = replies.partition_point(|reply| reply.footer < character);
+        // A hit within the footer may land just beyond its hidden marker.
+        for index in [next, next.wrapping_sub(1)] {
+            let Some(reply) = replies.get(index) else {
+                continue;
+            };
+            let rect = bounds(reply.footer);
+            if rect.top < client.top || rect.bottom > client.bottom {
+                continue;
+            }
+            let over_button = point.x < rect.right
+                && (rect.top - PROMPT_COPY_GAP..rect.bottom).contains(&point.y);
+            let over_reply = (reply.start..=reply.footer).contains(&character)
+                && (position_y(reply.start)..rect.bottom).contains(&point.y);
+            if over_button || over_reply {
+                return Some((rect, reply.action));
+            }
         }
-        next
-    };
-    let rect = bounds(footer);
-    if rect.top < client.top || rect.bottom > client.bottom {
-        return None;
-    }
-    let mut buffer = [0u16; 24];
-    let range = TextRange {
-        first: footer + 1,
-        last: footer + 23,
-        buffer: buffer.as_mut_ptr(),
-    };
-    SendMessageW(edit, EM_GETTEXTRANGE, 0, &range as *const _ as isize);
-    let end = buffer.iter().position(|&unit| unit == REPLY_END)?;
-    let index = String::from_utf16(&buffer[..end]).ok()?.parse().ok()?;
-    Some((rect, index))
+        None
+    })
 }
 
 pub unsafe fn prompt_at(edit: H, point: POINT) -> Option<usize> {
-    use windows::{
-        core::PCWSTR,
-        Win32::UI::Controls::RichEdit::{CHARRANGE, EM_FINDTEXTEXW, EM_GETTEXTRANGE, FINDTEXTEXW},
-    };
-    let character = SendMessageW(edit, EM_CHARFROMPOS, 0, &point as *const _ as isize);
-    let first = i32::try_from(character).ok()?.checked_add(1)?;
-    let marker = [PROMPT_MARKER, 0];
-    let mut query = FINDTEXTEXW {
-        chrg: CHARRANGE {
-            cpMin: first,
-            cpMax: 0,
-        },
-        lpstrText: PCWSTR(marker.as_ptr()),
-        ..Default::default()
-    };
-    // Search backward from the copy button to the start of its prompt cell.
-    let start = i32::try_from(SendMessageW(
+    let character = usize::try_from(SendMessageW(
         edit,
-        EM_FINDTEXTEXW,
+        EM_CHARFROMPOS,
         0,
-        &mut query as *mut _ as isize,
+        &point as *const _ as isize,
     ))
     .ok()?;
-    if start < 0 {
-        return None;
-    }
-    let mut buffer = [0u16; 24];
-    let range = TextRange {
-        first: start + 1,
-        last: start + 23,
-        buffer: buffer.as_mut_ptr(),
-    };
-    SendMessageW(edit, EM_GETTEXTRANGE, 0, &range as *const _ as isize);
-    let end = buffer.iter().position(|&unit| unit == PROMPT_END)?;
-    String::from_utf16(&buffer[..end]).ok()?.parse().ok()
+    COPY_MARKERS.with(|cache| {
+        let cache = cache.borrow();
+        let prompts = &cache.get(&edit)?.prompts;
+        let previous = prompts
+            .partition_point(|&(position, _)| position <= character)
+            .checked_sub(1)?;
+        Some(prompts[previous].1)
+    })
 }
 
 pub unsafe fn clicked_action(edit: H, link: &LinkNotification) -> Option<(usize, Option<POINT>)> {
@@ -1923,4 +1948,5 @@ pub unsafe fn display(h: H, mut rtf: String) {
         &opts as *const _ as usize,
         rtf.as_ptr() as isize,
     );
+    index_copy_markers(h);
 }

@@ -932,6 +932,10 @@ unsafe extern "system" fn edit_hint_proc(
         return DefSubclassProc(h, message, w, l);
     }
     let field = GetDlgCtrlID(h);
+    if field as usize == INPUT_ID && message == WM_SETCURSOR && l as u16 as u32 == HTCLIENT {
+        SetCursor(LoadCursorW(0, IDC_IBEAM));
+        return 1;
+    }
     let is_search = field as usize == SIDEBAR_SEARCH || field == options::SEARCH;
     if is_search
         && ((message == WM_CHAR && matches!(w, 10 | 13))

@@ -497,6 +497,16 @@ fn inside(rect: RECT, point: POINT) -> bool {
     point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
 }
 
+unsafe fn text_cursor_at(edit: H, point: POINT, inline: bool) -> *const u16 {
+    if inline || copy_button(edit, point).is_some_and(|button| inside(button, point)) {
+        IDC_HAND
+    } else if blank_margin(edit, point) {
+        IDC_ARROW
+    } else {
+        IDC_IBEAM
+    }
+}
+
 pub(super) unsafe fn copy_button(edit: H, point: POINT) -> Option<RECT> {
     message_copy_target(edit, point).map(|(bounds, _)| bounds)
 }
@@ -1084,6 +1094,7 @@ unsafe extern "system" fn edit_proc(
         return overlay;
     }
     if m == document::EM_SETTEXTEX || m == WM_NCDESTROY {
+        document::clear_copy_markers(h);
         INLINE_HOVER.with(|hover| {
             if hover.get().is_some_and(|(window, _)| window == h) {
                 hover.set(None);
@@ -1216,16 +1227,17 @@ unsafe extern "system" fn edit_proc(
     }
     if m == WM_SETCURSOR && (l as u16) as u32 == HTCLIENT {
         let mut point: POINT = zeroed();
-        if GetCursorPos(&mut point) != 0 && ScreenToClient(h, &mut point) != 0 {
-            if copy_button(h, point).is_some_and(|button| inside(button, point)) {
-                SetCursor(LoadCursorW(0, IDC_HAND));
-                return 1;
-            }
-            if blank_margin(h, point) {
-                SetCursor(LoadCursorW(0, IDC_ARROW));
-                return 1;
-            }
-        }
+        let cursor = if GetCursorPos(&mut point) != 0 && ScreenToClient(h, &mut point) != 0 {
+            text_cursor_at(
+                h,
+                point,
+                document::inline_action_at(h, Some(point)).is_some(),
+            )
+        } else {
+            IDC_IBEAM
+        };
+        SetCursor(LoadCursorW(0, cursor));
+        return 1;
     }
     if matches!(m, WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_VSCROLL | WM_KILLFOCUS)
         && INLINE_HOVER.get().is_some()
@@ -1298,11 +1310,7 @@ unsafe extern "system" fn edit_proc(
                 prompt_hover(h, overlay, Some(point));
             }
             inline_hover(h, overlay, work);
-            if work.is_some() || copy_button(h, point).is_some_and(|button| inside(button, point)) {
-                SetCursor(LoadCursorW(0, IDC_HAND));
-            } else if blank_margin(h, point) {
-                SetCursor(LoadCursorW(0, IDC_ARROW));
-            }
+            SetCursor(LoadCursorW(0, text_cursor_at(h, point, work.is_some())));
         }
     }
     let up = match m {
