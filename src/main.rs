@@ -111,6 +111,38 @@ const COMPOSER_GAP: i32 = 18;
 const COMPOSER_MAX_LINES: i32 = 13;
 const TITLE_EDIT: usize = 141;
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
+thread_local! {
+    static CLICK_OWNER: std::cell::Cell<H> = const { std::cell::Cell::new(0) };
+    static COMPLETION_ACKNOWLEDGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe fn acknowledge_app_click(owner: H, message: &MSG) {
+    if owner == 0
+        || !matches!(message.message,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+            | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK
+            | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN | WM_NCXBUTTONDOWN
+            | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDBLCLK | WM_NCMBUTTONDBLCLK | WM_NCXBUTTONDBLCLK)
+        || GetAncestor(message.hwnd, GA_ROOTOWNER) != owner
+    {
+        return;
+    }
+    COMPLETION_ACKNOWLEDGED.set(true);
+    APP.with(|state| {
+        if let Ok(mut state) = state.try_borrow_mut() {
+            if let Some(app) = state.as_mut() {
+                app.acknowledge_completions();
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn observe_click(code: i32, removed: usize, message: isize) -> isize {
+    if code >= 0 && removed == PM_REMOVE as usize && message != 0 {
+        acknowledge_app_click(CLICK_OWNER.get(), &*(message as *const MSG));
+    }
+    CallNextHookEx(0, code, removed, message)
+}
 fn wide(s: &str) -> Vec<u16> {
     s.replace('\0', "�").encode_utf16().chain(Some(0)).collect()
 }
@@ -2198,7 +2230,14 @@ impl App {
             self.rebuild_list();
         }
     }
-    fn acknowledge_selected_row(&mut self, row: usize) {
+    fn acknowledge_completions(&mut self) {
+        if COMPLETION_ACKNOWLEDGED.replace(false) && !self.completed_chats.is_empty() {
+            self.completed_chats.clear();
+            self.rebuild_list();
+        }
+    }
+
+    fn focus_composer_for_selected_row(&self, row: usize) {
         if self.extra.scheduled_window
             || self
                 .rows
@@ -2207,12 +2246,8 @@ impl App {
         {
             return;
         }
-        if self.completed_chats.remove(&self.selected) {
-            self.rebuild_list();
-        }
         if self.settings.is_none() && !self.question_panel.visible() {
             unsafe {
-                // ACK_COMPLETION is posted only after a mouse click on a chat row.
                 if GetFocus() == self.list {
                     SetFocus(self.input);
                     let end = GetWindowTextLengthW(self.input);
@@ -2540,6 +2575,7 @@ impl App {
     }
 
     fn render(&mut self) {
+        self.acknowledge_completions();
         self.update_question_panel();
         if self.dirty {
             let s = if self.diff_mode {
@@ -3503,6 +3539,7 @@ impl App {
         }
     }
     fn tick(&mut self) {
+        self.acknowledge_completions();
         let mut changed = false;
         for index in 0..250 {
             let Ok(e) = self.server.events.try_recv() else {
@@ -3808,12 +3845,12 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
             });
             0
         }
-        order::ACK_COMPLETION => {
+        order::FOCUS_COMPOSER => {
             APP.with(|state| {
-                if let Ok(mut state) = state.try_borrow_mut() {
-                    if let Some(app) = state.as_mut() {
+                if let Ok(state) = state.try_borrow() {
+                    if let Some(app) = state.as_ref() {
                         if a as H == app.list {
-                            app.acknowledge_selected_row(b as usize);
+                            app.focus_composer_for_selected_row(b as usize);
                         }
                     }
                 }
@@ -4488,7 +4525,13 @@ fn main() {
             PostMessageW(w, options::SHOW_ACCOUNT_ANALYTICS, 0, 0);
         }
         let mut m: MSG = zeroed();
+        CLICK_OWNER.set(w);
+        // Observe the same mouse messages inside native dialog and menu loops.
+        let click_hook = SetWindowsHookExW(WH_GETMESSAGE, Some(observe_click), 0, GetWindowThreadProcessId(w, std::ptr::null_mut()));
         while GetMessageW(&mut m, 0, 0, 0) > 0 {
+            if click_hook == 0 {
+                acknowledge_app_click(w, &m);
+            }
             if APP.with(|slot| {
                 slot.borrow()
                     .as_ref()
@@ -4646,6 +4689,10 @@ fn main() {
                 DispatchMessageW(&m);
             }
         }
+        if click_hook != 0 {
+            UnhookWindowsHookEx(click_hook);
+        }
+        CLICK_OWNER.set(0);
         let restart = APP.with(|s| {
             if let Some(a) = s.borrow_mut().take() {
                 // Release this process's relay before relaunching, keeping the saved pairing.
@@ -5226,7 +5273,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_dots_clear_on_clicking_the_current_chat_or_switching() {
+    fn app_clicks_clear_completion_dots_and_chat_rows_still_focus_the_composer() {
         unsafe {
             let window = CreateWindowExW(
                 0,
@@ -5252,6 +5299,26 @@ mod tests {
             app.completed_chats = ["First", "Second", "Third"].map(str::to_owned).into();
             app.rebuild_list();
             app.layout();
+            acknowledge_app_click(window, &MSG {
+                hwnd: app.output, message: WM_MOUSEMOVE, ..zeroed()
+            });
+            app.acknowledge_completions();
+            assert_eq!(app.completed_chats.len(), 3);
+            let composer = app.input;
+            APP.with(|state| *state.borrow_mut() = Some(app));
+            CLICK_OWNER.set(window);
+            let thread = GetWindowThreadProcessId(window, std::ptr::null_mut());
+            let hook = SetWindowsHookExW(WH_GETMESSAGE, Some(observe_click), 0, thread);
+            assert_ne!(hook, 0);
+            PostMessageW(composer, WM_LBUTTONDOWN, 0, 0);
+            let mut message: MSG = zeroed();
+            assert_ne!(PeekMessageW(&mut message, composer, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE), 0);
+            UnhookWindowsHookEx(hook);
+            CLICK_OWNER.set(0);
+            let mut app = APP.with(|state| state.borrow_mut().take().unwrap());
+            assert!(app.completed_chats.is_empty());
+            app.update_completion_badge("Third", true);
+            assert!(app.completed_chats.contains("Third"));
             let selection = SendMessageW(app.list, LB_GETCURSEL, 0, 0);
             let mut item: RECT = zeroed();
             assert!(
@@ -5271,14 +5338,14 @@ mod tests {
                 PeekMessageW(
                     &mut message,
                     window,
-                    order::ACK_COMPLETION,
-                    order::ACK_COMPLETION,
+                    order::FOCUS_COMPOSER,
+                    order::FOCUS_COMPOSER,
                     PM_REMOVE
                 ),
                 0
             );
             assert_eq!(message.wParam as H, app.list);
-            app.acknowledge_selected_row(message.lParam as usize);
+            app.focus_composer_for_selected_row(message.lParam as usize);
             assert_eq!(GetFocus(), app.input);
             assert_eq!(text(app.input), "Saved draft");
             assert!(!app.completed_chats.contains("First"));

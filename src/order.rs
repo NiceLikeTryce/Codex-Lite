@@ -57,7 +57,7 @@ pub fn is_group(item: isize) -> bool {
     item <= PINNED
 }
 pub const TOGGLE_GROUP: u32 = WM_APP + 12;
-pub const ACK_COMPLETION: u32 = WM_APP + 94;
+pub const FOCUS_COMPOSER: u32 = WM_APP + 94;
 #[derive(Clone)]
 pub struct Groups {
     pub pins: Vec<String>,
@@ -177,7 +177,7 @@ pub unsafe extern "system" fn group_keys(
             ) >= 0
                 && (rect.top..rect.bottom).contains(&y)
             {
-                PostMessageW(GetParent(h), ACK_COMPLETION, h as usize, row);
+                PostMessageW(GetParent(h), FOCUS_COMPOSER, h as usize, row);
             }
         }
     }
