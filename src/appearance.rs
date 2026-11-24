@@ -281,6 +281,42 @@ unsafe fn paint_buffered(dc: HDC, rect: RECT, draw: impl Fn(HDC, RECT)) {
     draw(dc, rect);
 }
 
+unsafe fn paint_turn_action(h: H, dc: HDC) {
+    let mut rect: RECT = zeroed();
+    GetClientRect(h, &mut rect);
+    let pressed = SendMessageW(h, BM_GETSTATE, 0, 0) & BST_PUSHED as isize != 0;
+    let enabled = GetWindowLongPtrW(h, GWL_STYLE) & WS_DISABLED as isize == 0;
+    let stop = text(h) == "Stop";
+    let tone = if enabled && (pressed || HOVERED.get().0 == h) {
+        ACCENT
+    } else {
+        INK
+    };
+    paint_buffered(dc, rect, |dc, mut bounds| {
+        fill(dc, bounds, COMPOSER);
+        if !draw_send(dc, bounds, tone, !enabled, stop) {
+            let brush = CreateSolidBrush(theme::color(tone));
+            let old_brush = SelectObject(dc, brush);
+            let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, bounds.left + 2, bounds.top + 2, bounds.right - 1, bounds.bottom - 1);
+            SelectObject(dc, old_pen);
+            SelectObject(dc, old_brush);
+            DeleteObject(brush);
+            let old = SelectObject(dc, SendMessageW(h, WM_GETFONT, 0, 0));
+            SetTextColor(dc, if theme::is_light() { rgb(255, 255, 255) } else { 0 });
+            SetBkMode(dc, TRANSPARENT as i32);
+            DrawTextW(
+                dc,
+                wide(if stop { "■" } else { "↑" }).as_ptr(),
+                -1,
+                &mut bounds,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(dc, old);
+        }
+    });
+}
+
 unsafe fn draw_context(dc: HDC, rect: RECT, percent: f32) {
     let size = 16.0;
     let x = (rect.left + rect.right) as f32 / 2.0 - size / 2.0;
@@ -1118,9 +1154,25 @@ unsafe extern "system" fn hover_proc(
         Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
         Shell::{DefSubclassProc, RemoveWindowSubclass},
     };
-    if matches!(GetDlgCtrlID(h) as usize, MODEL | TURN_ACTION) {
+    let control = GetDlgCtrlID(h) as usize;
+    if matches!(control, MODEL | TURN_ACTION) {
         match message {
             WM_ERASEBKGND => return 1,
+            WM_PAINT if control == TURN_ACTION => {
+                // Keep native button input and accessibility, but publish the
+                // entire face once after the press or turn state has changed.
+                let mut paint = zeroed();
+                let dc = BeginPaint(h, &mut paint);
+                if dc != 0 {
+                    paint_turn_action(h, dc);
+                }
+                EndPaint(h, &paint);
+                return 0;
+            }
+            WM_PRINTCLIENT if control == TURN_ACTION => {
+                paint_turn_action(h, w as HDC);
+                return 0;
+            }
             WM_SETTEXT => {
                 // The native button erases and paints immediately when its label
                 // changes. Defer that paint until the updated bounds are ready.
@@ -1167,6 +1219,15 @@ unsafe extern "system" fn hover_proc(
         }
     }
     let result = DefSubclassProc(h, message, w, l);
+    if control == TURN_ACTION
+        && matches!(
+            message,
+            BM_SETSTATE | WM_ENABLE | WM_CAPTURECHANGED | WM_LBUTTONDOWN | WM_LBUTTONUP
+                | WM_KEYDOWN | WM_KEYUP
+        )
+    {
+        InvalidateRect(h, std::ptr::null(), 0);
+    }
     match message {
         WM_MOUSEMOVE => {
             if let Some((_, x, y)) = SIDEBAR_HOVER_RESET
@@ -1826,24 +1887,8 @@ pub unsafe fn draw(b: isize) -> isize {
         });
         return 1;
     } else if id == TURN_ACTION {
-        let stop = text(item.hwndItem) == "Stop";
-        let tone = if selected || hovered { ACCENT } else { INK };
-        paint_buffered(dc, rect, |dc, mut bounds| {
-            fill(dc, bounds, COMPOSER);
-            if !draw_send(dc, bounds, tone, disabled, stop) {
-                let old = SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0));
-                SetTextColor(dc, theme::color(INK));
-                SetBkMode(dc, TRANSPARENT as i32);
-                DrawTextW(
-                    dc,
-                    wide(if stop { "■" } else { "↑" }).as_ptr(),
-                    -1,
-                    &mut bounds,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-                SelectObject(dc, old);
-            }
-        });
+        // Native press and focus notifications can request synchronous owner
+        // drawing. The button paints its complete face in WM_PAINT instead.
         return 1;
     } else if id == LIST {
         backdrop(dc, rect, item.hwndItem, true);

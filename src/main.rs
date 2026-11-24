@@ -2820,11 +2820,14 @@ impl App {
             }
             SEND => self.send(),
             TURN_ACTION if !self.busy => self.send(),
-            TURN_ACTION if !self.live_turn.is_empty() => self.req(
-                Pending::Stop(self.selected.clone()),
-                "turn/interrupt",
-                json!({"threadId":self.selected,"turnId":self.live_turn}),
-            ),
+            TURN_ACTION if !self.live_turn.is_empty() => {
+                self.req(
+                    Pending::Stop(self.selected.clone()),
+                    "turn/interrupt",
+                    json!({"threadId":self.selected,"turnId":self.live_turn}),
+                );
+                return;
+            }
             _ => {}
         }
         self.render();
@@ -4848,6 +4851,16 @@ mod tests {
             let erased = SendMessageW(button, WM_ERASEBKGND, dc as usize, 0);
             ReleaseDC(button, dc);
             assert_eq!(erased, 1);
+            let screen = GetDC(window);
+            let frame = CreateCompatibleDC(screen);
+            let image = CreateCompatibleBitmap(screen, 34, 34);
+            let previous = SelectObject(frame, image);
+            SendMessageW(button, BM_SETSTATE, 1, 0);
+            SendMessageW(button, WM_PRINTCLIENT, frame as usize, PRF_CLIENT as isize);
+            let background = theme::color(appearance::COMPOSER);
+            assert_eq!(GetPixel(frame, 2, 2), background);
+            assert_ne!(GetPixel(frame, 17, 4), background);
+            SendMessageW(button, BM_SETSTATE, 0, 0);
             app.action(TURN_ACTION, 0);
             assert!(matches!(app.pending.get(&app.seq), Some(Pending::Stop(_))));
             app.event(json!({"method":"turn/completed","params":{
@@ -4860,6 +4873,13 @@ mod tests {
             assert_ne!(EqualRect(&initial, &final_bounds), 0);
             assert_eq!(text(button), "Send");
             assert_eq!(visibility, 0);
+            SendMessageW(button, WM_PRINTCLIENT, frame as usize, PRF_CLIENT as isize);
+            assert_eq!(GetPixel(frame, 2, 2), background);
+            assert_ne!(GetPixel(frame, 17, 4), background);
+            SelectObject(frame, previous);
+            DeleteObject(image);
+            DeleteDC(frame);
+            ReleaseDC(window, screen);
             DestroyWindow(window);
         }
     }
