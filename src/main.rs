@@ -105,6 +105,7 @@ const OWNER_LABEL: u32 = 0x0d;
 const HISTORY_UP: u32 = WM_APP + 19;
 const PROGRESS_TIMER: usize = 93;
 const STEER_STATUS_TIMER: usize = 94;
+const COMPLETION_WATCH_TIMER: usize = 95;
 const TRANSCRIPT_TOP: i32 = 86;
 const COMPOSER_BOTTOM: i32 = 83;
 const COMPOSER_GAP: i32 = 18;
@@ -496,6 +497,7 @@ fn weekly_remaining(v: &Value) -> Option<i64> {
 }
 enum Pending {
     Completion(String, u64, String),
+    CompletionWatch(String, String),
     Init,
     Account,
     Limits,
@@ -597,6 +599,8 @@ struct App {
     steer_status: H,
     progress: std::cell::Cell<Option<(&'static str, usize)>>,
     completed_chats: std::collections::HashSet<String>,
+    finished_turns: std::collections::VecDeque<(String, String)>,
+    watching_completions: bool,
     context: H,
     context_tip: footer::Tip,
     writer_retry: Option<WriterRetry>,
@@ -904,6 +908,8 @@ impl App {
             steer_status,
             progress: std::cell::Cell::new(None),
             completed_chats: std::collections::HashSet::new(),
+            finished_turns: Default::default(),
+            watching_completions: false,
             context,
             context_tip,
             writer_retry: None,
@@ -1879,6 +1885,7 @@ impl App {
     }
 
     fn controls(&mut self) {
+        self.sync_completion_watch();
         unsafe {
             self.resize_composer();
         }
@@ -2855,6 +2862,10 @@ impl App {
                 }
                 return;
             }
+            Pending::CompletionWatch(chat, turn) => {
+                self.apply_watched_completion(&chat, &turn, &m["result"]);
+                return;
+            }
             Pending::Remote(request) => {
                 self.remote_reply(request, m);
                 return;
@@ -3298,9 +3309,11 @@ impl App {
         }
     }
     fn update_completion_badge(&mut self, thread: &str, completed: bool) {
-        let new_badge = completed && self.completed_chats.insert(thread.to_owned());
+        if completed {
+            self.completed_chats.insert(thread.to_owned());
+        }
         self.rebuild_list();
-        if new_badge && !self.extra.scheduled_window {
+        if completed && !self.extra.scheduled_window {
             unsafe {
                 notifications::completed(self.w);
             }
@@ -3330,6 +3343,9 @@ impl App {
         }
         let thread = strv(p, "threadId");
         if method == "turn/completed" && !thread.is_empty() {
+            if !self.accept_turn_completion(thread, strv(&p["turn"], "id")) {
+                return;
+            }
             self.question_panel.clear_live(Some(thread));
         }
         let completed = method == "turn/completed" && strv(&p["turn"], "status") == "completed";
@@ -3813,6 +3829,16 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                 if let Ok(slot) = slot.try_borrow() {
                     if let Some(app) = slot.as_ref() {
                         app.advance_progress();
+                    }
+                }
+            });
+            0
+        }
+        WM_TIMER if a == COMPLETION_WATCH_TIMER => {
+            APP.with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut() {
+                    if let Some(app) = slot.as_mut() {
+                        app.probe_running_completions();
                     }
                 }
             });

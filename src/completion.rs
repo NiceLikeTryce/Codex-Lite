@@ -55,7 +55,150 @@ fn unfocused_completion_recovers_final_text_without_manual_refresh() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn background_watcher_recovers_each_turn_once_even_after_the_badge_is_cleared() {
+    unsafe {
+        let w = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            std::ptr::null(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            900,
+            700,
+            0,
+            0,
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null(),
+        );
+        let mut app = App::new(w, Server::launch(0).unwrap());
+        app.selected = "visible-chat".into();
+        app.online = true;
+        let finished = |id| json!({"id":id,"status":"completed","items":[]});
+        app.background.insert(
+            "other-chat".into(),
+            RunningChat {
+                history: History::default(),
+                turn: "first".into(),
+                diff: String::new(),
+                workspace: String::new(),
+                inherited: Choice::default(),
+            },
+        );
+        app.sync_completion_watch();
+        assert!(app.watching_completions);
+        app.probe_running_completions();
+        let request = app.seq;
+        assert!(
+            matches!(app.pending.get(&request), Some(Pending::CompletionWatch(chat, id)) if chat == "other-chat" && id == "first")
+        );
+        app.probe_running_completions();
+        assert_eq!(app.seq, request);
+        app.response(request, &json!({"result":{"data":[finished("first")]}}));
+        assert!(!app.background.contains_key("other-chat"));
+        assert!(app.completed_chats.remove("other-chat"));
+        app.rows.push(("other-chat".into(), "Other chat".into()));
+        app.event(json!({"method":"turn/completed","params":{"threadId":"other-chat","turn":finished("first")}}));
+        assert!(!app.completed_chats.contains("other-chat"));
+        for id in ["second", "third"] {
+            app.event(json!({"method":"turn/completed","params":{"threadId":"other-chat","turn":finished(id)}}));
+            assert!(app.completed_chats.contains("other-chat"));
+        }
+        assert_eq!(app.finished_turns.len(), 3);
+        app.sync_completion_watch();
+        assert!(!app.watching_completions);
+        DestroyWindow(w);
+    }
+}
+
 impl App {
+    fn running_turn(&self, chat: &str) -> Option<&str> {
+        let turn = if chat == self.selected && self.busy {
+            &self.live_turn
+        } else {
+            &self.background.get(chat)?.turn
+        };
+        (!turn.is_empty()).then_some(turn.as_str())
+    }
+
+    pub(super) fn accept_turn_completion(&mut self, chat: &str, turn: &str) -> bool {
+        if turn.is_empty() {
+            return true;
+        }
+        if self
+            .running_turn(chat)
+            .is_some_and(|running| running != turn)
+            || self
+                .finished_turns
+                .iter()
+                .any(|(c, t)| c == chat && t == turn)
+        {
+            return false;
+        }
+        if self.finished_turns.len() == 128 {
+            self.finished_turns.pop_front();
+        }
+        self.finished_turns.push_back((chat.into(), turn.into()));
+        true
+    }
+
+    pub(super) fn sync_completion_watch(&mut self) {
+        let watch = self.online
+            && !self.extra.scheduled_window
+            && (self.busy || !self.background.is_empty());
+        if watch != self.watching_completions {
+            unsafe {
+                if watch {
+                    self.watching_completions =
+                        SetTimer(self.w, COMPLETION_WATCH_TIMER, 5000, None) != 0;
+                } else {
+                    KillTimer(self.w, COMPLETION_WATCH_TIMER);
+                    self.watching_completions = false;
+                }
+            }
+        }
+    }
+
+    pub(super) fn probe_running_completions(&mut self) {
+        if !self.watching_completions || unsafe { notifications::focused(self.w) } {
+            return;
+        }
+        let runs: Vec<_> = std::iter::once(self.selected.as_str())
+            .chain(self.background.keys().map(String::as_str))
+            .filter_map(|chat| {
+                let turn = self.running_turn(chat)?;
+                let requested = self.pending.values().any(|request| match request {
+                    Pending::CompletionWatch(c, t) | Pending::Completion(c, _, t) => {
+                        c == chat && t == turn
+                    }
+                    _ => false,
+                });
+                (!requested).then(|| (chat.to_owned(), turn.to_owned()))
+            })
+            .collect();
+        for (chat, turn) in runs {
+            self.req(
+                Pending::CompletionWatch(chat.clone(), turn),
+                "thread/turns/list",
+                json!({"threadId":chat,"sortDirection":"desc","itemsView":"notLoaded","limit":1}),
+            );
+        }
+    }
+
+    pub(super) fn apply_watched_completion(&mut self, chat: &str, expected: &str, result: &Value) {
+        if self.running_turn(chat) != Some(expected) {
+            return;
+        }
+        if let Some(turn) = entries(&result["data"]).find(|turn| {
+            strv(turn, "id") == expected
+                && matches!(strv(turn, "status"), "completed" | "interrupted" | "failed")
+        }) {
+            self.event(json!({"method":"turn/completed","params":{"threadId":chat,"turn":turn}}));
+        }
+    }
+
     pub(super) fn check_saved_completion(&mut self, turn: &str) {
         if !self.online
             || self.selected.is_empty()

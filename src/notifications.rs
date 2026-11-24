@@ -1,5 +1,8 @@
 use super::*;
-use std::{cell::Cell, sync::OnceLock};
+use std::{
+    cell::Cell,
+    sync::{mpsc, OnceLock},
+};
 use windows_sys::Win32::UI::Shell::*;
 
 pub const MESSAGE: u32 = WM_APP + 22;
@@ -154,8 +157,10 @@ fn completion_feedback(
     )
 }
 
-unsafe fn focused(w: H) -> bool {
-    GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == w
+pub(super) unsafe fn focused(w: H) -> bool {
+    IsWindowVisible(w) != 0
+        && IsIconic(w) == 0
+        && GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == w
 }
 
 pub unsafe fn permission(w: H) {
@@ -203,10 +208,34 @@ extern "system" {
     fn MessageBeep(kind: u32) -> i32;
 }
 
-unsafe fn play_codex_sound() {
-    const ASYNC_MEMORY: u32 = 0x0001 | 0x0002 | 0x0004;
-    static SOUND: &[u8] = include_bytes!("../assets/codex-notification.wav");
-    PlaySoundW(SOUND.as_ptr(), 0, ASYNC_MEMORY);
+fn play_codex_sound() {
+    static PLAYER: OnceLock<Option<mpsc::Sender<()>>> = OnceLock::new();
+    let player = PLAYER.get_or_init(|| {
+        let (send, pending) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("codex-notification-sound".into())
+            .spawn(move || {
+                const SND_MEMORY: u32 = 0x0004;
+                const SND_NODEFAULT: u32 = 0x0002;
+                static SOUND: &[u8] = include_bytes!("../assets/codex-notification.wav");
+                for () in pending {
+                    // Let each chime finish without blocking the window thread.
+                    unsafe {
+                        if PlaySoundW(SOUND.as_ptr(), 0, SND_MEMORY | SND_NODEFAULT) == 0 {
+                            MessageBeep(MB_OK);
+                        }
+                    }
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    if !player
+        .as_ref()
+        .is_some_and(|player| player.send(()).is_ok())
+    {
+        unsafe { MessageBeep(MB_OK) };
+    }
 }
 
 pub unsafe fn event(w: H, id: u32, message: u32) {
