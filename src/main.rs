@@ -3513,7 +3513,10 @@ impl App {
                     self.info("Follow-ups are paused. Open the composer’s + menu to manage them.");
                 } else {
                     self.info(if why.is_empty() {
-                        strv(t, "status")
+                        match strv(t, "status") {
+                            "interrupted" => "Interrupted",
+                            status => status,
+                        }
                     } else {
                         why
                     });
@@ -4893,6 +4896,7 @@ mod tests {
                 "threadId":"turn-action-test","turn":{"id":"live","status":"interrupted"}
             }}));
             app.render();
+            assert_eq!(text(app.status), "Interrupted");
             let mut final_bounds: RECT = zeroed();
             GetWindowRect(button, &mut final_bounds);
             assert_ne!(IsWindowVisible(button), 0);

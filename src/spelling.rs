@@ -239,27 +239,53 @@ unsafe fn receive_check(edit: H) {
     }
 }
 
-unsafe fn word_bounds(edit: H, dc: HDC, mark: &Mark, height: i32) -> Option<RECT> {
-    let location = SendMessageW(edit, EM_POSFROMCHAR, mark.range.start, 0);
-    if location == -1 {
-        return None;
-    }
-    let left = location as i16 as i32;
-    let top = (location >> 16) as i16 as i32;
-    let font = SendMessageW(edit, WM_GETFONT, 0, 0);
-    let old = SelectObject(dc, font);
+unsafe fn character_position(edit: H, index: usize) -> Option<(i32, i32)> {
+    let location = SendMessageW(edit, EM_POSFROMCHAR, index, 0);
+    (location != -1).then_some((location as i16 as i32, (location >> 16) as i16 as i32))
+}
+
+unsafe fn word_bounds(edit: H, dc: HDC, mark: &Mark, height: i32) -> Vec<RECT> {
     let units: Vec<_> = mark.word.encode_utf16().collect();
-    let mut extent: SIZE = zeroed();
-    GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut extent);
-    if old != 0 {
-        SelectObject(dc, old);
+    let mut bounds = Vec::new();
+    let mut start = mark.range.start;
+    while start < mark.range.end {
+        let line = SendMessageW(edit, EM_LINEFROMCHAR, start, 0).max(0) as usize;
+        let next = SendMessageW(edit, EM_LINEINDEX, line + 1, 0);
+        let end = if next > start as isize {
+            mark.range.end.min(next as usize)
+        } else {
+            mark.range.end
+        };
+        if let Some((left, top)) = character_position(edit, start) {
+            // Use the edit's glyph positions, since a misspelling may wrap across rows.
+            let right =
+                if let Some((x, _)) = character_position(edit, end).filter(|(_, y)| *y == top) {
+                    x
+                } else {
+                    let mut tail = end - 1;
+                    if tail > start && (0xdc00..=0xdfff).contains(&units[tail - mark.range.start]) {
+                        tail -= 1;
+                    }
+                    let (x, _) = character_position(edit, tail).unwrap_or((left, top));
+                    let glyph = &units[tail - mark.range.start..end - mark.range.start];
+                    let old = SelectObject(dc, SendMessageW(edit, WM_GETFONT, 0, 0));
+                    let mut extent: SIZE = zeroed();
+                    GetTextExtentPoint32W(dc, glyph.as_ptr(), glyph.len() as i32, &mut extent);
+                    if old != 0 {
+                        SelectObject(dc, old);
+                    }
+                    x + extent.cx
+                };
+            bounds.push(RECT {
+                left: left.min(right),
+                top,
+                right: left.max(right),
+                bottom: top + height,
+            });
+        }
+        start = end;
     }
-    Some(RECT {
-        left,
-        top,
-        right: left + extent.cx,
-        bottom: top + height,
-    })
+    bounds
 }
 
 unsafe fn draw(edit: H, dc: HDC) {
@@ -282,16 +308,15 @@ unsafe fn draw(edit: H, dc: HDC) {
     MARKS.with(|map| {
         if let Some(marks) = map.borrow().get(&edit) {
             for mark in marks {
-                let Some(rect) = word_bounds(edit, dc, mark, height) else {
-                    continue;
-                };
-                let y = rect.bottom - 2;
-                if y < viewport.top || y >= viewport.bottom {
-                    continue;
-                }
-                MoveToEx(dc, rect.left, y, std::ptr::null_mut());
-                for (i, x) in ((rect.left + 2)..=rect.right).step_by(2).enumerate() {
-                    LineTo(dc, x, y - (1 - (i as i32 & 1)));
+                for rect in word_bounds(edit, dc, mark, height) {
+                    let y = rect.bottom - 2;
+                    if y < viewport.top || y >= viewport.bottom {
+                        continue;
+                    }
+                    MoveToEx(dc, rect.left, y, std::ptr::null_mut());
+                    for (i, x) in ((rect.left + 2)..=rect.right).step_by(2).enumerate() {
+                        LineTo(dc, x, y - (1 - (i as i32 & 1)));
+                    }
                 }
             }
         }
@@ -326,7 +351,7 @@ unsafe fn context_menu(edit: H, coords: isize) -> bool {
                 if keyboard {
                     return mark.range.contains(&caret);
                 }
-                word_bounds(edit, dc, mark, height).is_some_and(|r| {
+                word_bounds(edit, dc, mark, height).iter().any(|r| {
                     point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom
                 })
             })
@@ -335,7 +360,7 @@ unsafe fn context_menu(edit: H, coords: isize) -> bool {
     if keyboard {
         if let Some(bounds) = mark
             .as_ref()
-            .and_then(|mark| word_bounds(edit, dc, mark, height))
+            .and_then(|mark| word_bounds(edit, dc, mark, height).into_iter().next())
         {
             screen = POINT {
                 x: bounds.left,
@@ -458,5 +483,44 @@ fn windows_checker_returns_an_exact_misspelling_range_and_a_suggestion() {
         assert!(suggestions(&mark.word)
             .iter()
             .any(|word| word.eq_ignore_ascii_case("misspelled")));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn underline_bounds_follow_visual_lines_instead_of_extending_past_a_wrap() {
+    unsafe {
+        let word = "selections+autocomplete".repeat(3);
+        let edit = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            wide(&word).as_ptr(),
+            WS_POPUP | (ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+            0,
+            0,
+            160,
+            180,
+            0,
+            0,
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null(),
+        );
+        assert_ne!(edit, 0);
+        let mark = Mark {
+            range: 0..word.encode_utf16().count(),
+            word,
+        };
+        let dc = GetDC(edit);
+        let height = line_height(edit, dc);
+        let bounds = word_bounds(edit, dc, &mark, height);
+        ReleaseDC(edit, dc);
+        let mut viewport: RECT = zeroed();
+        SendMessageW(edit, EM_GETRECT, 0, (&mut viewport as *mut RECT) as isize);
+        assert!(bounds.len() > 1);
+        assert!(bounds
+            .iter()
+            .all(|r| r.left >= viewport.left && r.right <= viewport.right + 1));
+        assert!(bounds.windows(2).all(|rows| rows[0].top < rows[1].top));
+        DestroyWindow(edit);
     }
 }
