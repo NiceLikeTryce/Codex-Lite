@@ -188,14 +188,7 @@ fn changed_rule(mode: &str, count: &str, at: &str) -> io::Result<String> {
     })
 }
 fn notice(w: H, msg: &str) {
-    unsafe {
-        MessageBoxW(
-            w,
-            wide(msg).as_ptr(),
-            wide("Codex scheduled tasks").as_ptr(),
-            MB_OK,
-        );
-    }
+    form::message(w, msg, "Codex scheduled tasks", MB_OK);
 }
 fn edit_task(w: H, t: &Task) -> io::Result<()> {
     let (keep, count, time) = timing(t.field("rrule"));
@@ -215,7 +208,7 @@ fn edit_task(w: H, t: &Task) -> io::Result<()> {
         time,
     ];
     loop {
-        let Some(v) = form::show_themed(
+        let Some(v) = form::show(
             w,
             "Edit scheduled task",
             vec![
@@ -364,6 +357,8 @@ fn all_tasks(root: &Path) -> (Vec<Entry>, Vec<String>) {
     (results, errors)
 }
 
+const FILTER_CHOICES: [&str; 3] = ["All tasks", "Active", "Paused"];
+
 struct Manager {
     root: PathBuf,
     tasks: Vec<Entry>,
@@ -371,15 +366,15 @@ struct Manager {
     selected: String,
     preferred: String,
     workspace: String,
+    filter: usize,
 }
 impl Manager {
     unsafe fn populate(&mut self, window: H) {
-        let filter = SendDlgItemMessageW(window, FILTER as i32, CB_GETCURSEL, 0, 0);
         let list = GetDlgItem(window, TASK_LIST as i32);
         SendMessageW(list, LB_RESETCONTENT, 0, 0);
         self.visible.clear();
         for (index, task) in self.tasks.iter().enumerate() {
-            if filter == 1 && !task.active() || filter == 2 && task.active() {
+            if self.filter == 1 && !task.active() || self.filter == 2 && task.active() {
                 continue;
             }
             let status = if task.active() { "Active" } else { "Paused" };
@@ -479,6 +474,9 @@ impl Manager {
 }
 
 unsafe extern "system" fn manager_proc(window: H, message: u32, wp: usize, lp: isize) -> isize {
+    if matches!(message, WM_SETTINGCHANGE | WM_THEMECHANGED) {
+        appearance::refresh_popup(window);
+    }
     if message == WM_INITDIALOG {
         SetWindowLongPtrW(window, GWLP_USERDATA, lp);
         set(window, "Scheduled tasks");
@@ -495,19 +493,16 @@ unsafe extern "system" fn manager_proc(window: H, message: u32, wp: usize, lp: i
             child
         };
         let filter = make(
-            "COMBOBOX",
-            "",
-            WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+            "BUTTON",
+            FILTER_CHOICES[0],
+            WS_TABSTOP | BS_OWNERDRAW as u32,
             FILTER,
             20,
             18,
             175,
-            180,
+            31,
         );
-        for caption in ["All tasks", "Active", "Paused"] {
-            SendMessageW(filter, CB_ADDSTRING, 0, wide(caption).as_ptr() as isize);
-        }
-        SendMessageW(filter, CB_SETCURSEL, 0, 0);
+        appearance::install_hover(filter);
         make(
             "LISTBOX",
             "",
@@ -536,13 +531,7 @@ unsafe extern "system" fn manager_proc(window: H, message: u32, wp: usize, lp: i
                 32,
             ));
         }
-        let dark = (!theme::is_light()) as i32;
-        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            window,
-            20,
-            &dark as *const _ as _,
-            4,
-        );
+        appearance::popup_chrome(window);
         let mut bounds: RECT = zeroed();
         GetWindowRect(GetParent(window), &mut bounds);
         SetWindowPos(
@@ -563,14 +552,20 @@ unsafe extern "system" fn manager_proc(window: H, message: u32, wp: usize, lp: i
     ) {
         return appearance::options_color(wp as isize);
     }
-    if message == WM_DRAWITEM {
-        if lp != 0 {
-            appearance::settings_button(
-                &*(lp as *const DRAWITEMSTRUCT),
-                None,
-                appearance::SettingsButton::Action,
-            );
+    if message == WM_MEASUREITEM && lp != 0 && chatmenu::measure(window, lp) {
+        return 1;
+    }
+    if message == WM_DRAWITEM && lp != 0 {
+        if chatmenu::draw(lp) {
+            return 1;
         }
+        let item = &*(lp as *const DRAWITEMSTRUCT);
+        let style = if item.CtlID as usize == FILTER {
+            appearance::SettingsButton::Dropdown
+        } else {
+            appearance::SettingsButton::Action
+        };
+        appearance::settings_button(item, None, style);
         return 1;
     }
     if message == WM_CLOSE {
@@ -586,7 +581,13 @@ unsafe extern "system" fn manager_proc(window: H, message: u32, wp: usize, lp: i
     }
     let code = (wp >> 16) as u32;
     match wp & 65535 {
-        FILTER if code == CBN_SELCHANGE => (*manager).populate(window),
+        FILTER if code == BN_CLICKED => {
+            let button = GetDlgItem(window, FILTER as i32);
+            if let Some(choice) = form::choose(window, button, &FILTER_CHOICES) {
+                (*manager).filter = choice;
+                (*manager).populate(window);
+            }
+        }
         TASK_LIST if code == LBN_SELCHANGE => (*manager).update_selection(window),
         TASK_LIST if code == LBN_DBLCLK => (*manager).edit_or_toggle(window, false),
         EDIT | PAUSE => (*manager).edit_or_toggle(window, wp & 65535 == PAUSE),
@@ -620,6 +621,7 @@ pub fn manage(w: H, preferred: &str, workspace: &str) {
         selected,
         preferred: preferred.into(),
         workspace: workspace.into(),
+        filter: 0,
     };
     unsafe {
         DialogBoxIndirectParamW(

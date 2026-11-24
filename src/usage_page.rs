@@ -514,10 +514,10 @@ impl App {
             let error = response["error"]["message"].as_str();
             let message = error.unwrap_or("Usage reset processed.");
             let owner = if IsWindow(pane) != 0 { pane } else { self.w };
-            MessageBoxW(
+            form::message(
                 owner,
-                wide(message).as_ptr(),
-                wide("Usage resets").as_ptr(),
+                message,
+                "Usage resets",
                 MB_OK,
             );
             self.request_usage(pane);

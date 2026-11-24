@@ -522,8 +522,58 @@ unsafe fn choose_color(h: H, color: u32) -> Option<u32> {
     dialog.hwndOwner = h;
     dialog.rgbResult = color;
     dialog.lpCustColors = custom.as_mut_ptr();
-    dialog.Flags = CC_FULLOPEN | CC_RGBINIT;
+    dialog.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ENABLEHOOK;
+    dialog.lpfnHook = Some(color_picker_hook);
     (ChooseColorW(&mut dialog) != 0).then_some(dialog.rgbResult)
+}
+
+unsafe extern "system" fn color_picker_hook(h: H, message: u32, w: usize, l: isize) -> usize {
+    unsafe extern "system" fn style_control(window: H, _: isize) -> i32 {
+        let mut class = [0u16; 16];
+        let len = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32);
+        let class = String::from_utf16_lossy(&class[..len as usize]);
+        let style = GetWindowLongPtrW(window, GWL_STYLE) as i32 & BS_TYPEMASK;
+        if class.eq_ignore_ascii_case("Edit") {
+            shortcuts::install_select_all(window);
+        } else if class.eq_ignore_ascii_case("Button") && matches!(style, BS_PUSHBUTTON | BS_DEFPUSHBUTTON) {
+            SendMessageW(window, BM_SETSTYLE, BS_OWNERDRAW as usize, 1);
+            appearance::install_hover(window);
+        }
+        1
+    }
+    match message {
+        WM_INITDIALOG => {
+            appearance::popup_chrome(h);
+            EnumChildWindows(h, Some(style_control), 0);
+            SendMessageW(h, DM_SETDEFID, IDOK as usize, 0);
+            0
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            appearance::refresh_popup(h);
+            0
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
+            appearance::options_color(w as HDC) as usize
+        }
+        WM_MEASUREITEM if l != 0 && chatmenu::measure(h, l) => 1,
+        WM_DRAWITEM if l != 0 => {
+            if chatmenu::draw(l) {
+                return 1;
+            }
+            let item = &*(l as *const DRAWITEMSTRUCT);
+            if item.CtlType != ODT_BUTTON {
+                return 0;
+            }
+            let style = if item.CtlID as i32 == IDOK {
+                appearance::SettingsButton::Primary
+            } else {
+                appearance::SettingsButton::Action
+            };
+            appearance::settings_button(item, None, style);
+            1
+        }
+        _ => 0,
+    }
 }
 fn settings_tab(value: i32) -> Option<i32> {
     SECTIONS.iter().any(|(id, _)| *id == value).then_some(value)
@@ -1660,10 +1710,10 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
                     PostMessageW(GetParent(h), APPLIED, 0, 0);
                 }
                 Err(e) => {
-                    MessageBoxW(
+                    form::message(
                         h,
-                        wide(&e.to_string()).as_ptr(),
-                        wide("Options could not be applied").as_ptr(),
+                        &e.to_string(),
+                        "Options could not be applied",
                         MB_OK | MB_ICONERROR,
                     );
                 }
@@ -1693,10 +1743,10 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    MessageBoxW(
+                    form::message(
                         h,
-                        wide(&error.to_string()).as_ptr(),
-                        wide(title).as_ptr(),
+                        &error.to_string(),
+                        title,
                         MB_OK | MB_ICONERROR,
                     );
                 }
@@ -1711,10 +1761,10 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             }
             Ok(None) => {}
             Err(error) => {
-                MessageBoxW(
+                form::message(
                     h,
-                    wide(&error.to_string()).as_ptr(),
-                    wide("Background image").as_ptr(),
+                    &error.to_string(),
+                    "Background image",
                     MB_OK | MB_ICONERROR,
                 );
             }
@@ -1756,10 +1806,10 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
     1
 }
 unsafe fn notify_error(owner: H, title: &str, error: &str) {
-    MessageBoxW(
+    form::message(
         owner,
-        wide(error).as_ptr(),
-        wide(title).as_ptr(),
+        error,
+        title,
         MB_OK | MB_ICONWARNING,
     );
 }

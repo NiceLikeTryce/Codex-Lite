@@ -31,6 +31,10 @@ unsafe extern "system" fn select_all_proc(
         SendMessageW(edit, EM_SETSEL, 0, -1);
         return 0;
     }
+    if message == WM_CONTEXTMENU && GetDlgCtrlID(edit) as usize != OUTPUT_ID {
+        chatmenu::edit_popup(edit, data);
+        return 0;
+    }
     DefSubclassProc(edit, message, key, data)
 }
 
@@ -195,7 +199,7 @@ pub unsafe fn edit(owner: H, shortcuts: &mut Shortcuts) {
             .zip(&values)
             .map(|((label, _), value)| form::Field::text(label, value))
             .collect();
-        let Some(entered) = form::show_themed(owner, "Keyboard shortcuts", fields) else {
+        let Some(entered) = form::show(owner, "Keyboard shortcuts", fields) else {
             return;
         };
         match Shortcuts::parse(entered.iter().map(String::as_str)) {
@@ -204,12 +208,7 @@ pub unsafe fn edit(owner: H, shortcuts: &mut Shortcuts) {
                 return;
             }
             Err(error) => {
-                MessageBoxW(
-                    owner,
-                    wide(&error).as_ptr(),
-                    wide("Keyboard shortcuts").as_ptr(),
-                    MB_OK | MB_ICONWARNING,
-                );
+                form::message(owner, &error, "Keyboard shortcuts", MB_OK | MB_ICONWARNING);
                 values = entered;
             }
         }

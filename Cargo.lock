@@ -18,6 +18,7 @@ dependencies = [
  "toml_edit",
  "webview2-com",
  "windows",
+ "windows-core",
  "windows-sys",
 ]
 

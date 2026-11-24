@@ -9,7 +9,7 @@ pub const CANVAS: u32 = rgb(6, 15, 34);
 const NAV: u32 = rgb(8, 24, 44);
 pub const SURFACE: u32 = rgb(14, 32, 55);
 pub const COMPOSER: u32 = rgb(15, 32, 55);
-const INK: u32 = rgb(223, 242, 248);
+pub(super) const INK: u32 = rgb(223, 242, 248);
 const MUTED: u32 = rgb(152, 192, 207);
 const ACCENT: u32 = rgb(124, 212, 240);
 const EDGE: u32 = rgb(35, 79, 101);
@@ -2029,6 +2029,29 @@ pub unsafe fn options_color(dc: HDC) -> isize {
     SetTextColor(dc, theme::color(INK));
     SetBkColor(dc, theme::color(COMPOSER));
     brush(dc, COMPOSER)
+}
+
+pub unsafe fn popup_chrome(window: H) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    let dark = (!theme::is_light()) as i32;
+    if DwmSetWindowAttribute(window, 20, (&dark as *const i32).cast(), 4) < 0 {
+        DwmSetWindowAttribute(window, 19, (&dark as *const i32).cast(), 4);
+    }
+    for (attribute, value) in [(34, EDGE), (35, COMPOSER), (36, INK)] {
+        let color = theme::color(value);
+        DwmSetWindowAttribute(window, attribute, (&color as *const u32).cast(), 4);
+    }
+}
+
+pub unsafe fn refresh_popup(window: H) {
+    if theme::refresh_system_theme() {
+        let owner = GetAncestor(window, GA_ROOTOWNER);
+        if owner != 0 && owner != window {
+            PostMessageW(owner, POPUP_PALETTE_CHANGED, 0, 0);
+        }
+    }
+    popup_chrome(window);
+    RedrawWindow(window, std::ptr::null(), 0, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 pub unsafe fn draw_question_option(

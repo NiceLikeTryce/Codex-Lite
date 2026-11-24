@@ -68,6 +68,7 @@ const UI_FONT: &str = "Segoe UI";
 const OUTPUT_ID: usize = 133;
 const INPUT_ID: usize = 134;
 const SERVER_READY: u32 = WM_APP + 1;
+const POPUP_PALETTE_CHANGED: u32 = WM_APP + 116;
 const WINDOW_REACTIVATED: u32 = WM_APP + 115;
 const USAGE: usize = 135;
 const CONTEXT: usize = 136;
@@ -3308,14 +3309,12 @@ impl App {
                             workspace,
                             serde_json::to_string_pretty(p).unwrap_or_default()
                         );
-                        unsafe {
-                            MessageBoxW(
-                                self.w,
-                                wide(&detail).as_ptr(),
-                                wide("Allow this action once?").as_ptr(),
-                                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                            ) == IDYES
-                        }
+                        form::message(
+                            self.w,
+                            &detail,
+                            "Allow this action once?",
+                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                        ) == IDYES
                     } else {
                         false
                     };
@@ -3560,6 +3559,7 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
         }
         WM_NOTIFY if b != 0 && (*(b as *const NMHDR)).code == TTN_SHOW => {
             let tooltip = (*(b as *const NMHDR)).hwndFrom;
+            footer::style_tip(tooltip);
             let above_pointer = APP.with(|state| {
                 state.try_borrow().is_ok_and(|state| {
                     state.as_ref().is_some_and(|app| {
@@ -3873,8 +3873,8 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
             }
             0
         }
-        WM_SETTINGCHANGE | WM_THEMECHANGED => {
-            if theme::refresh_system_theme() {
+        WM_SETTINGCHANGE | WM_THEMECHANGED | POPUP_PALETTE_CHANGED => {
+            if m == POPUP_PALETTE_CHANGED || theme::refresh_system_theme() {
                 APP.with(|slot| {
                     if let Ok(mut slot) = slot.try_borrow_mut() {
                         if let Some(app) = slot.as_mut() {
@@ -4093,10 +4093,10 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
         }
         options::RESTART => {
             if updates::installing() {
-                MessageBoxW(
+                form::message(
                     w,
-                    wide("Wait for the update to finish before restarting.").as_ptr(),
-                    wide("Update in progress").as_ptr(),
+                    "Wait for the update to finish before restarting.",
+                    "Update in progress",
                     MB_OK | MB_ICONINFORMATION,
                 );
             } else {
@@ -4124,10 +4124,10 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                     }
                     Ok(false) => {}
                     Err(message) => {
-                        MessageBoxW(
+                        form::message(
                             w,
-                            wide(&message).as_ptr(),
-                            wide("Restart paused").as_ptr(),
+                            &message,
+                            "Restart paused",
                             MB_OK | MB_ICONINFORMATION,
                         );
                     }
@@ -4272,19 +4272,19 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                         .and_then(|slot| slot.as_ref().map(App::unfinished_work))
                         .unwrap_or(true)
                 });
-                if !busy || MessageBoxW(
+                if !busy || form::message(
                     w,
-                    wide("Quit Codex Lite? This can interrupt chats and discard queued follow-ups.").as_ptr(),
-                    wide("Codex Lite").as_ptr(),
+                    "Quit Codex Lite? This can interrupt chats and discard queued follow-ups.",
+                    "Codex Lite",
                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                 ) == IDYES {
                     let saved = APP.with(|state| {
                         state.borrow_mut().as_mut().map_or(Ok(()), App::save_resume)
                     });
                     if let Err(error) = saved {
-                        MessageBoxW(
-                            w, wide(&format!("Could not save your draft. {error}")).as_ptr(),
-                            wide("Quit paused").as_ptr(), MB_OK | MB_ICONWARNING,
+                        form::message(
+                            w, &format!("Could not save your draft. {error}"),
+                            "Quit paused", MB_OK | MB_ICONWARNING,
                         );
                         return 0;
                     }
@@ -4329,10 +4329,10 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
 fn main() {
     unsafe {
         if let Err(error) = paths::initialize() {
-            MessageBoxW(
+            form::message(
                 0,
-                wide(&format!("Could not open Codex Lite folders. {error}")).as_ptr(),
-                wide("Cannot start Codex Lite").as_ptr(),
+                &format!("Could not open Codex Lite folders. {error}"),
+                "Cannot start Codex Lite",
                 MB_OK | MB_ICONERROR,
             );
             return;
@@ -4344,13 +4344,12 @@ fn main() {
                 Ok(Some(primary)) => Some(primary),
                 Ok(None) => return,
                 Err(error) => {
-                    MessageBoxW(
+                    form::message(
                         0,
-                        wide(&format!(
+                        &format!(
                             "Could not open the Codex Lite instance lock. {error}"
-                        ))
-                        .as_ptr(),
-                        wide("Cannot start Codex Lite").as_ptr(),
+                        ),
+                        "Cannot start Codex Lite",
                         MB_OK | MB_ICONERROR,
                     );
                     return;
@@ -4403,10 +4402,10 @@ fn main() {
         let server = match Server::launch(w) {
             Ok(v) => v,
             Err(e) => {
-                MessageBoxW(
+                form::message(
                     0,
-                    wide(&e.to_string()).as_ptr(),
-                    wide("Cannot start Codex").as_ptr(),
+                    &e.to_string(),
+                    "Cannot start Codex",
                     MB_OK | MB_ICONERROR,
                 );
                 return;
@@ -4673,13 +4672,12 @@ fn main() {
                     .arg(placement.to_string())
                     .spawn()
             }) {
-                MessageBoxW(
+                form::message(
                     0,
-                    wide(&format!(
+                    &format!(
                         "Open Codex Lite again to finish restarting. {error}"
-                    ))
-                    .as_ptr(),
-                    wide("Could not restart Codex Lite").as_ptr(),
+                    ),
+                    "Could not restart Codex Lite",
                     MB_OK | MB_ICONERROR,
                 );
             }

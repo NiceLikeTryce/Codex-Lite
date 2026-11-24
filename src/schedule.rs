@@ -88,25 +88,21 @@ pub fn edit(app: &mut App) {
                     && m.parse::<u8>().is_ok_and(|n| n < 60)
             });
         if !remove && (v[0].trim().is_empty() || !valid) {
-            unsafe {
-                MessageBoxW(
-                    app.w,
-                    wide("Enter instructions and a time from 00:00 through 23:59.").as_ptr(),
-                    wide("Scheduled task").as_ptr(),
-                    MB_OK,
-                );
-            }
+            form::message(
+                app.w,
+                "Enter instructions and a time from 00:00 through 23:59.",
+                "Scheduled task",
+                MB_OK,
+            );
             continue;
         }
         if remove
-            && unsafe {
-                MessageBoxW(
-                    app.w,
-                    wide("Remove this Lite schedule?").as_ptr(),
-                    wide("Scheduled task").as_ptr(),
-                    MB_YESNO | MB_DEFBUTTON2,
-                )
-            } != IDYES
+            && form::message(
+                app.w,
+                "Remove this Lite schedule?",
+                "Scheduled task",
+                MB_YESNO | MB_DEFBUTTON2,
+            ) != IDYES
         {
             return;
         }
@@ -179,7 +175,7 @@ pub fn edit_local(
         draft["workspace"] = json!(workspace);
     }
     loop {
-        let Some(values) = form::show_themed(
+        let Some(values) = form::show(
             owner,
             if prior.is_some() {
                 "Edit scheduled task"
@@ -221,15 +217,12 @@ pub fn edit_local(
           "threadId":if mode == "Continue this chat" {Some(target)} else {None},
           "cadence":values[3],"time":time,"status":values[5]});
         if name.is_empty() || prompt.is_empty() || !valid_time(time) {
-            unsafe {
-                MessageBoxW(
-                    owner,
-                    wide("Enter a name, instructions, and a time from 00:00 through 23:59.")
-                        .as_ptr(),
-                    wide("Scheduled task").as_ptr(),
-                    MB_OK | MB_ICONWARNING,
-                );
-            }
+            form::message(
+                owner,
+                "Enter a name, instructions, and a time from 00:00 through 23:59.",
+                "Scheduled task",
+                MB_OK | MB_ICONWARNING,
+            );
             continue;
         }
         if mode == "New chat each run" {

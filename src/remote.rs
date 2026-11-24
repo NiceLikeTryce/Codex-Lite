@@ -713,7 +713,7 @@ impl App {
                     };
                 }
                 DeviceCommand::Rename => {
-                    if let Some(fields) = form::show_themed(
+                    if let Some(fields) = form::show(
                         pane,
                         "Rename device",
                         vec![form::Field::text("Display name in Codex Lite", label)],

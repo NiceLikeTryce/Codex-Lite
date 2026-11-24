@@ -1,13 +1,109 @@
 use crate::paths::DEFAULT_ROOT;
 use std::path::{Path, PathBuf};
 use windows::{
-    core::{w, Error, Result, HSTRING, PCWSTR},
+    core::{implement, w, Error, Interface, Ref, Result, HSTRING, PCWSTR},
     Win32::{
         Foundation::HWND,
-        System::Com::*,
+        System::{Com::*, Ole::IOleWindow},
         UI::Shell::{Common::COMDLG_FILTERSPEC, *},
     },
 };
+
+#[implement(IFileDialogEvents)]
+struct PickerTheme;
+
+fn picker_window(dialog: Ref<IFileDialog>) -> Option<super::H> {
+    let ole = dialog.as_ref()?.cast::<IOleWindow>().ok()?;
+    let handle = unsafe { ole.GetWindow().ok()? };
+    Some(handle.0 as super::H)
+}
+
+unsafe extern "system" fn picker_theme_proc(
+    window: super::H,
+    message: u32,
+    w: usize,
+    l: isize,
+    subclass: usize,
+    _: usize,
+) -> isize {
+    use windows_sys::Win32::UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass},
+        WindowsAndMessaging::{WM_NCDESTROY, WM_SETTINGCHANGE, WM_THEMECHANGED},
+    };
+    if matches!(message, WM_SETTINGCHANGE | WM_THEMECHANGED) {
+        crate::appearance::refresh_popup(window);
+    } else if message == WM_NCDESTROY {
+        RemoveWindowSubclass(window, Some(picker_theme_proc), subclass);
+    }
+    DefSubclassProc(window, message, w, l)
+}
+
+#[allow(non_snake_case)]
+impl IFileDialogEvents_Impl for PickerTheme_Impl {
+    fn OnFolderChange(&self, dialog: Ref<IFileDialog>) -> Result<()> {
+        if let Some(window) = picker_window(dialog) {
+            unsafe {
+                crate::appearance::popup_chrome(window);
+                windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                    window,
+                    Some(picker_theme_proc),
+                    1,
+                    0,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn OnFolderChanging(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn OnFileOk(&self, _: Ref<IFileDialog>) -> Result<()> {
+        Ok(())
+    }
+    fn OnSelectionChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+        Ok(())
+    }
+    fn OnTypeChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+        Ok(())
+    }
+    fn OnShareViolation(
+        &self,
+        _: Ref<IFileDialog>,
+        _: Ref<IShellItem>,
+    ) -> Result<FDE_SHAREVIOLATION_RESPONSE> {
+        Ok(FDESVR_DEFAULT)
+    }
+    fn OnOverwrite(
+        &self,
+        dialog: Ref<IFileDialog>,
+        item: Ref<IShellItem>,
+    ) -> Result<FDE_OVERWRITE_RESPONSE> {
+        let Some(window) = picker_window(dialog) else {
+            return Ok(FDEOR_DEFAULT);
+        };
+        let Some(path) = item.as_ref().and_then(|item| unsafe { path_of(item).ok() }) else {
+            return Ok(FDEOR_DEFAULT);
+        };
+        let replace = crate::form::confirm_with_title(
+            window,
+            "Confirm Save As",
+            &format!("This file already exists. Replace it?\r\n\r\n{path}"),
+            "Replace",
+        );
+        Ok(if replace { FDEOR_ACCEPT } else { FDEOR_REFUSE })
+    }
+}
+
+unsafe fn show_picker(picker: &IFileDialog, owner: super::H) -> Result<()> {
+    let events: IFileDialogEvents = PickerTheme.into();
+    let subscription = picker.Advise(&events).ok();
+    let result = picker.Show(Some(HWND(owner as *mut _)));
+    if let Some(cookie) = subscription {
+        let _ = picker.Unadvise(cookie);
+    }
+    result
+}
 
 /// Run the Explorer folder picker on the parent window's UI thread.
 pub fn pick(owner: super::H, current: &str, title: &str) -> Result<Option<String>> {
@@ -130,7 +226,7 @@ fn save(
             let folder: IShellItem =
                 SHCreateItemFromParsingName(&HSTRING::from(data.as_os_str()), None)?;
             picker.SetFolder(&folder)?;
-            if let Err(error) = picker.Show(Some(HWND(owner as *mut _))) {
+            if let Err(error) = show_picker(&picker, owner) {
                 if error.code().0 as u32 == 0x800704c7 {
                     return Ok(None);
                 }
@@ -177,7 +273,7 @@ fn select(
                         SHCreateItemFromParsingName(&HSTRING::from(data.as_os_str()), None)
                     })?;
             picker.SetFolder(&folder)?;
-            if let Err(error) = picker.Show(Some(HWND(owner as *mut _))) {
+            if let Err(error) = show_picker(&picker, owner) {
                 if error.code().0 as u32 == 0x800704c7 {
                     return Ok(Vec::new());
                 }

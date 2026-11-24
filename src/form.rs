@@ -7,6 +7,7 @@ const EDITOR_TEMPLATE: [u32; 6] = {
 };
 const EDITOR_PATH: i32 = 2999;
 const FIRST_INPUT: i32 = 3000;
+const SS_ICON: u32 = 0x0003;
 
 pub struct Field<'a> {
     pub label: &'a str,
@@ -28,7 +29,6 @@ struct Form<'a> {
     title: &'a str,
     fields: Vec<Field<'a>>,
     result: Option<Vec<String>>,
-    themed: bool,
     multiline_height: i32,
 }
 
@@ -48,6 +48,9 @@ unsafe fn layout_editor(window: H) {
 }
 
 unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
+    if matches!(m, WM_SETTINGCHANGE | WM_THEMECHANGED) {
+        appearance::refresh_popup(h);
+    }
     let editor = GetWindowLongPtrW(h, GWL_STYLE) & WS_THICKFRAME as isize != 0;
     if editor {
         if m == WM_GETMINMAXINFO {
@@ -64,15 +67,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         SetWindowLongPtrW(h, GWLP_USERDATA, l);
         let f = &*(l as *const Form);
         set(h, f.title);
-        if f.themed {
-            let dark = (!theme::is_light()) as i32;
-            windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-                h,
-                20,
-                &dark as *const _ as _,
-                4,
-            );
-        }
+        appearance::popup_chrome(h);
         let owner = GetAncestor(h, GA_ROOTOWNER);
         let font = SendMessageW(GetDlgItem(owner, STATUS as i32), WM_GETFONT, 0, 0);
         let font = if font == 0 {
@@ -112,21 +107,21 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
                     font,
                 )
             } else {
-                let c = control(
+                let value = field
+                    .choices
+                    .iter()
+                    .copied()
+                    .find(|choice| *choice == field.value);
+                let button = control(
                     h,
-                    "COMBOBOX",
-                    "",
-                    WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+                    "BUTTON",
+                    value.unwrap_or(""),
+                    WS_TABSTOP | BS_OWNERDRAW as u32,
                     FIRST_INPUT as usize + i,
                     font,
                 );
-                for (n, val) in field.choices.iter().enumerate() {
-                    SendMessageW(c, CB_ADDSTRING, 0, wide(val).as_ptr() as isize);
-                    if *val == field.value {
-                        SendMessageW(c, CB_SETCURSEL, n, 0);
-                    }
-                }
-                c
+                appearance::install_hover(button);
+                button
             };
             if field.choices.is_empty() {
                 if field.multiline {
@@ -143,36 +138,25 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             } else {
                 28
             };
-            MoveWindow(
-                input,
-                17,
-                y,
-                462,
-                if field.choices.is_empty() { size } else { 210 },
-                1,
-            );
+            MoveWindow(input, 17, y, 462, size, 1);
             y += size + 10;
         }
         for (id, label, x) in [(IDOK, "OK", 382), (IDCANCEL, "Cancel", 282)] {
-            let style = if f.themed {
-                BS_OWNERDRAW as u32
-            } else if id == IDOK {
-                BS_DEFPUSHBUTTON as u32
-            } else {
-                0
-            };
-            let b = control(h, "BUTTON", label, WS_TABSTOP | style, id as usize, font);
-            if f.themed {
-                appearance::install_hover(b);
-            }
+            let b = control(
+                h,
+                "BUTTON",
+                label,
+                WS_TABSTOP | BS_OWNERDRAW as u32,
+                id as usize,
+                font,
+            );
+            appearance::install_hover(b);
             MoveWindow(b, x, y, 96, 31, 1);
         }
         let mut r: RECT = zeroed();
         GetWindowRect(GetParent(h), &mut r);
         SetWindowPos(h, 0, r.left + 45, r.top + 50, 510, y + 83, SWP_NOZORDER);
-        if f.themed {
-            SendMessageW(h, DM_SETDEFID, IDOK as usize, 0);
-        }
+        SendMessageW(h, DM_SETDEFID, IDOK as usize, 0);
         let input = GetDlgItem(h, FIRST_INPUT);
         SetFocus(input);
         if editor {
@@ -184,28 +168,39 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         m,
         WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX
     ) {
-        let form = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Form;
-        if !form.is_null() && (*form).themed {
-            return appearance::options_color(w as isize);
-        }
+        return appearance::options_color(w as isize);
     }
     if m == WM_MEASUREITEM && l != 0 && chatmenu::measure(h, l) {
         return 1;
     }
-    if m == WM_DRAWITEM {
+    if m == WM_DRAWITEM && l != 0 {
         if l != 0 && chatmenu::draw(l) {
             return 1;
         }
         let form = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Form;
-        if !form.is_null() && (*form).themed {
+        if !form.is_null() {
             let item = &*(l as *const DRAWITEMSTRUCT);
-            let kind = if item.CtlID == IDOK as u32 {
-                appearance::SettingsButton::Primary
-            } else {
-                appearance::SettingsButton::Action
+            let kind = match item.CtlID as i32 {
+                IDOK => appearance::SettingsButton::Primary,
+                IDCANCEL => appearance::SettingsButton::Action,
+                _ => appearance::SettingsButton::Dropdown,
             };
             appearance::settings_button(item, None, kind);
             return 1;
+        }
+    }
+    if m == WM_COMMAND && (w >> 16) as u32 == BN_CLICKED {
+        let id = (w & 65535) as i32;
+        let form = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Form;
+        if id >= FIRST_INPUT {
+            if let Some(field) = form
+                .as_ref()
+                .and_then(|form| form.fields.get((id - FIRST_INPUT) as usize))
+                .filter(|field| !field.choices.is_empty())
+            {
+                choose(h, GetDlgItem(h, id), field.choices);
+                return 1;
+            }
         }
     }
     if m == WM_COMMAND && (w & 65535) == IDOK as usize {
@@ -225,15 +220,26 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
     0
 }
 pub fn show(w: H, title: &str, fields: Vec<Field>) -> Option<Vec<String>> {
-    show_form(w, title, fields, false, 84, &options::TEMPLATE)
-}
-pub fn show_themed(w: H, title: &str, fields: Vec<Field>) -> Option<Vec<String>> {
-    show_form(w, title, fields, true, 84, &options::TEMPLATE)
+    show_form(w, title, fields, 84, &options::TEMPLATE)
 }
 pub fn show_editor(w: H, title: &str, label: &str, value: &str) -> Option<String> {
     let mut field = Field::text(label, value);
     field.multiline = true;
-    show_form(w, title, vec![field], true, 265, &EDITOR_TEMPLATE)?.pop()
+    show_form(w, title, vec![field], 265, &EDITOR_TEMPLATE)?.pop()
+}
+
+pub unsafe fn choose(owner: H, button: H, choices: &[&str]) -> Option<usize> {
+    let current = text(button);
+    let font = SendMessageW(button, WM_GETFONT, 0, 0);
+    let choice = chatmenu::themed_popup(owner, button, font, 0, |menu| {
+        for (index, label) in choices.iter().enumerate() {
+            let check = if *label == current { "✓" } else { "" };
+            chatmenu::add_row(menu, index + 1, label, check, false, 0);
+        }
+    })
+    .checked_sub(1)?;
+    set(button, choices.get(choice)?);
+    Some(choice)
 }
 
 pub fn confirm(owner: H, description: &str, action: &str) -> bool {
@@ -245,9 +251,12 @@ pub fn confirm_with_title(owner: H, title: &str, description: &str, action: &str
         title,
         description,
         action,
+        dismiss: Some("Cancel"),
+        icon: 0,
         url: None,
     }
     .show(owner)
+        == IDYES
 }
 
 pub fn confirm_link(owner: H, url: &str) -> bool {
@@ -255,7 +264,23 @@ pub fn confirm_link(owner: H, url: &str) -> bool {
         title: "Open link",
         description: "Are you sure you want to open this link?",
         action: "Yes",
+        dismiss: Some("No"),
+        icon: 0,
         url: Some(url),
+    }
+    .show(owner)
+        == IDYES
+}
+
+pub fn message(owner: H, description: &str, title: &str, flags: u32) -> i32 {
+    let confirm = flags & 0xf == MB_YESNO;
+    Confirmation {
+        title,
+        description,
+        action: if confirm { "Yes" } else { "OK" },
+        dismiss: confirm.then_some("No"),
+        icon: flags & 0xf0,
+        url: None,
     }
     .show(owner)
 }
@@ -264,11 +289,13 @@ struct Confirmation<'a> {
     title: &'a str,
     description: &'a str,
     action: &'a str,
+    dismiss: Option<&'a str>,
+    icon: u32,
     url: Option<&'a str>,
 }
 
 impl Confirmation<'_> {
-    fn show(&self, owner: H) -> bool {
+    fn show(&self, owner: H) -> i32 {
         unsafe {
             DialogBoxIndirectParamW(
                 GetModuleHandleW(std::ptr::null()),
@@ -276,7 +303,7 @@ impl Confirmation<'_> {
                 owner,
                 Some(confirm_dialog),
                 self as *const Self as isize,
-            ) == IDYES as isize
+            ) as i32
         }
     }
 }
@@ -286,13 +313,7 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
         WM_INITDIALOG => {
             let content = &*(l as *const Confirmation<'_>);
             set(h, content.title);
-            let dark = (!theme::is_light()) as i32;
-            windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-                h,
-                20,
-                &dark as *const _ as _,
-                4,
-            );
+            appearance::popup_chrome(h);
             let root = GetAncestor(h, GA_ROOTOWNER);
             let font = SendMessageW(GetDlgItem(root, STATUS as i32), WM_GETFONT, 0, 0);
             let font = if font == 0 {
@@ -300,15 +321,33 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
             } else {
                 font
             };
-            let label = control(
-                h,
-                "STATIC",
-                content.description,
-                options::SS_NOPREFIX,
-                0,
-                font,
-            );
-            let (width, height, buttons_y, cancel) = if let Some(url) = content.url {
+            let width = if content.url.is_some() { 510 } else { 480 };
+            let owner = GetParent(h);
+            let mut monitor: MONITORINFO = zeroed();
+            monitor.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let display = MonitorFromWindow(owner, MONITOR_DEFAULTTOPRIMARY);
+            let area = if GetMonitorInfoW(display, &mut monitor) != 0 {
+                monitor.rcWork
+            } else {
+                RECT {
+                    right: GetSystemMetrics(SM_CXSCREEN),
+                    bottom: GetSystemMetrics(SM_CYSCREEN),
+                    ..zeroed()
+                }
+            };
+            let mut parent = area;
+            if owner != 0 {
+                GetWindowRect(owner, &mut parent);
+            }
+            let buttons_y = if let Some(url) = content.url {
+                let label = control(
+                    h,
+                    "STATIC",
+                    content.description,
+                    options::SS_NOPREFIX,
+                    0,
+                    font,
+                );
                 MoveWindow(label, 22, 17, 466, 32, 1);
                 let field = control(
                     h,
@@ -319,15 +358,76 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
                     font,
                 );
                 MoveWindow(field, 22, 54, 458, 90, 1);
-                (510, 239, 157, "No")
+                157
             } else {
-                MoveWindow(label, 22, 21, 380, 55, 1);
-                (430, 168, 84, "Cancel")
+                let icon = match content.icon {
+                    MB_ICONERROR => IDI_ERROR,
+                    MB_ICONWARNING => IDI_WARNING,
+                    MB_ICONINFORMATION => IDI_INFORMATION,
+                    MB_ICONQUESTION => IDI_QUESTION,
+                    _ => std::ptr::null(),
+                };
+                let left = if icon.is_null() {
+                    22
+                } else {
+                    let picture = control(h, "STATIC", "", SS_ICON, 0, font);
+                    SendMessageW(picture, STM_SETICON, LoadIconW(0, icon) as usize, 0);
+                    MoveWindow(picture, 22, 20, 32, 32, 1);
+                    67
+                };
+                let width = width - left - 29;
+                let mut bounds = RECT {
+                    right: width,
+                    ..zeroed()
+                };
+                let dc = GetDC(h);
+                let previous = SelectObject(dc, font);
+                DrawTextW(
+                    dc,
+                    wide(content.description).as_ptr(),
+                    -1,
+                    &mut bounds,
+                    DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
+                );
+                SelectObject(dc, previous);
+                ReleaseDC(h, dc);
+                let max_height = (area.bottom - area.top - 140).clamp(64, 390);
+                let height = (bounds.bottom + 8).clamp(38, max_height);
+                let label = if bounds.bottom + 8 > max_height || content.description.contains('\n')
+                {
+                    control(
+                        h,
+                        "EDIT",
+                        content.description,
+                        WS_TABSTOP
+                            | WS_VSCROLL
+                            | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+                        FIRST_INPUT as usize,
+                        font,
+                    )
+                } else {
+                    control(
+                        h,
+                        "STATIC",
+                        content.description,
+                        options::SS_NOPREFIX,
+                        0,
+                        font,
+                    )
+                };
+                MoveWindow(label, left, 19, width, height, 1);
+                31 + height
+            };
+            let accept = if content.dismiss.is_some() {
+                IDYES
+            } else {
+                IDOK
             };
             for (caption, id, x) in [
-                (cancel, IDCANCEL, width - 230),
-                (content.action, IDYES, width - 123),
+                (content.dismiss, IDCANCEL, width - 230),
+                (Some(content.action), accept, width - 123),
             ] {
+                let Some(caption) = caption else { continue };
                 let button = control(
                     h,
                     "BUTTON",
@@ -339,19 +439,31 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
                 MoveWindow(button, x, buttons_y, 94, 33, 1);
                 appearance::install_hover(button);
             }
-            let mut parent: RECT = zeroed();
-            GetWindowRect(GetParent(h), &mut parent);
-            let left = parent.left + ((parent.right - parent.left - width) / 2).max(0);
-            let top = parent.top + ((parent.bottom - parent.top - height) / 2).max(0);
+            let height = buttons_y + 82;
+            let left = (parent.left + (parent.right - parent.left - width) / 2)
+                .clamp(area.left, (area.right - width).max(area.left));
+            let top = (parent.top + (parent.bottom - parent.top - height) / 2)
+                .clamp(area.top, (area.bottom - height).max(area.top));
             SetWindowPos(h, 0, left, top, width, height, SWP_NOZORDER);
-            SendMessageW(h, DM_SETDEFID, IDCANCEL as usize, 0);
-            SetFocus(GetDlgItem(h, IDCANCEL));
+            let default = if accept == IDYES { IDCANCEL } else { IDOK };
+            SendMessageW(h, DM_SETDEFID, default as usize, 0);
+            SetFocus(GetDlgItem(h, default));
             0
         }
-        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC => appearance::options_color(w as isize),
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            appearance::refresh_popup(h);
+            0
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            appearance::options_color(w as isize)
+        }
+        WM_MEASUREITEM if l != 0 && chatmenu::measure(h, l) => 1,
         WM_DRAWITEM if l != 0 => {
+            if chatmenu::draw(l) {
+                return 1;
+            }
             let item = &*(l as *const DRAWITEMSTRUCT);
-            let style = if item.CtlID == IDYES as u32 {
+            let style = if matches!(item.CtlID as i32, IDYES | IDOK) {
                 appearance::SettingsButton::Primary
             } else {
                 appearance::SettingsButton::Action
@@ -360,14 +472,28 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
             1
         }
         WM_COMMAND => match (w & 65535) as i32 {
-            id @ (IDYES | IDCANCEL) => {
+            id @ (IDYES | IDOK | IDCANCEL) => {
+                let id = if GetDlgItem(h, IDYES) == 0 {
+                    IDOK
+                } else if id == IDOK {
+                    IDCANCEL
+                } else {
+                    id
+                };
                 EndDialog(h, id as isize);
                 1
             }
             _ => 0,
         },
         WM_CLOSE => {
-            EndDialog(h, IDCANCEL as isize);
+            EndDialog(
+                h,
+                if GetDlgItem(h, IDYES) == 0 {
+                    IDOK
+                } else {
+                    IDCANCEL
+                } as isize,
+            );
             1
         }
         _ => 0,
@@ -377,7 +503,6 @@ fn show_form(
     w: H,
     title: &str,
     fields: Vec<Field>,
-    themed: bool,
     multiline_height: i32,
     template: &[u32; 6],
 ) -> Option<Vec<String>> {
@@ -385,7 +510,6 @@ fn show_form(
         title,
         fields,
         result: None,
-        themed,
         multiline_height,
     };
     unsafe {
@@ -398,6 +522,57 @@ fn show_form(
         );
     }
     form.result
+}
+
+#[cfg(test)]
+#[test]
+fn confirmation_uses_current_palette_and_defaults_to_no() {
+    thread_local! {
+        static PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    unsafe extern "system" fn check(_: H, _: u32, timer: usize, _: u32) {
+        KillTimer(0, timer);
+        let window = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow();
+        let dc = GetDC(window);
+        let colors = || {
+            SendMessageW(window, WM_CTLCOLORDLG, dc as usize, 0);
+            (GetBkColor(dc), GetTextColor(dc))
+        };
+        let before = colors();
+        let mut next = theme::current();
+        next.apply_preset(theme::LIGHT_PRESET);
+        let changed = next.commit().is_ok();
+        SendMessageW(window, WM_THEMECHANGED, 0, 0);
+        let after = colors();
+        ReleaseDC(window, dc);
+        PROBE.set(
+            changed
+                && before != after
+                && after
+                    == (
+                        theme::color(appearance::COMPOSER),
+                        theme::color(appearance::INK),
+                    )
+                && GetFocus() == GetDlgItem(window, IDCANCEL)
+                && text(GetDlgItem(window, IDCANCEL)) == "No"
+                && text(GetDlgItem(window, IDYES)) == "Yes",
+        );
+        SendMessageW(window, WM_CLOSE, 0, 0);
+    }
+    let mut dark = theme::current();
+    dark.apply_preset(0);
+    dark.commit().unwrap();
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(check)) }, 0);
+    assert_ne!(
+        message(
+            0,
+            "Keep protected data?",
+            "Confirmation",
+            MB_YESNO | MB_DEFBUTTON2
+        ),
+        IDYES
+    );
+    assert!(PROBE.get());
 }
 
 #[cfg(test)]
@@ -464,7 +639,6 @@ fn global_instructions_editor_opens_without_selecting_text() {
         title: "Global AGENTS.md",
         fields: vec![field],
         result: None,
-        themed: true,
         multiline_height: 265,
     };
     let result = unsafe {
@@ -489,7 +663,6 @@ fn editor_resize_expands_text_and_keeps_buttons_visible() {
             title: "Global AGENTS.md",
             fields: vec![field],
             result: None,
-            themed: true,
             multiline_height: 265,
         };
         let editor = CreateDialogIndirectParamW(

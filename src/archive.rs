@@ -40,10 +40,10 @@ impl App {
             return;
         }
         if let Some(error) = result["error"]["message"].as_str() {
-            MessageBoxW(
+            form::message(
                 pane,
-                wide(error).as_ptr(),
-                wide("Archived chats").as_ptr(),
+                error,
+                "Archived chats",
                 MB_OK | MB_ICONWARNING,
             );
             return;
@@ -95,10 +95,10 @@ impl App {
             self.fetch_archive(pane, next);
         } else if let Some((id, title)) = picked.checked_sub(1).and_then(|i| rows.get(i)) {
             let question = format!("Restore this chat to your sidebar?\r\n\r\n{title}");
-            if MessageBoxW(
+            if form::message(
                 pane,
-                wide(&question).as_ptr(),
-                wide("Restore archived chat").as_ptr(),
+                &question,
+                "Restore archived chat",
                 MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
             ) == IDYES
             {
@@ -122,10 +122,10 @@ impl App {
             .is_some_and(|(window, ..)| *window == pane)
         {
             let message = error.unwrap_or("Chat restored to the sidebar.");
-            MessageBoxW(
+            form::message(
                 pane,
-                wide(message).as_ptr(),
-                wide("Archived chats").as_ptr(),
+                message,
+                "Archived chats",
                 MB_OK
                     | if error.is_some() {
                         MB_ICONWARNING

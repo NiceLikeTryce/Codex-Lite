@@ -92,6 +92,9 @@ impl Tip {
             GetModuleHandleW(std::ptr::null()),
             std::ptr::null(),
         );
+        let classic = wide("");
+        SetWindowTheme(window, classic.as_ptr(), classic.as_ptr());
+        style_tip(window);
         let mut tool: TTTOOLINFOW = zeroed();
         // The inbox common-controls v5 rejects the v6 reserved pointer.
         tool.cbSize = std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32;
@@ -131,6 +134,21 @@ impl Tip {
         }
         self.label = label;
     }
+}
+
+pub unsafe fn style_tip(window: H) {
+    SendMessageW(
+        window,
+        TTM_SETTIPBKCOLOR,
+        theme::color(appearance::SURFACE) as usize,
+        0,
+    );
+    SendMessageW(
+        window,
+        TTM_SETTIPTEXTCOLOR,
+        theme::color(appearance::INK) as usize,
+        0,
+    );
 }
 
 pub unsafe fn position_tip_above_pointer(tooltip: H) -> bool {

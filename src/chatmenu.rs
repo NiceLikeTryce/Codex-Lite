@@ -226,6 +226,50 @@ pub unsafe fn popup_at(
     result as usize
 }
 
+pub unsafe fn edit_popup(edit: H, coords: isize) {
+    let mut point = POINT {
+        x: coords as i16 as i32,
+        y: (coords >> 16) as i16 as i32,
+    };
+    if coords == -1 {
+        point = POINT { x: 8, y: 20 };
+        ClientToScreen(edit, &mut point);
+    }
+    let read_only = GetWindowLongPtrW(edit, GWL_STYLE) & ES_READONLY as isize != 0;
+    let (mut first, mut last) = (0u32, 0u32);
+    SendMessageW(
+        edit,
+        EM_GETSEL,
+        &mut first as *mut _ as usize,
+        &mut last as *mut _ as isize,
+    );
+    let selected = first != last;
+    let can_paste = IsClipboardFormatAvailable(13) != 0 || IsClipboardFormatAvailable(1) != 0;
+    let font = SendMessageW(edit, WM_GETFONT, 0, 0);
+    let actions = [
+        (
+            "Undo",
+            WM_UNDO,
+            read_only || SendMessageW(edit, EM_CANUNDO, 0, 0) == 0,
+        ),
+        ("Cut", WM_CUT, read_only || !selected),
+        ("Copy", WM_COPY, !selected),
+        ("Paste", WM_PASTE, read_only || !can_paste),
+        ("Delete", WM_CLEAR, read_only || !selected),
+        ("Select all", EM_SETSEL, GetWindowTextLengthW(edit) == 0),
+    ];
+    let command = popup_at(GetParent(edit), point, font, 0, 0, |menu| {
+        for (label, id, disabled) in actions {
+            add_row(menu, id as usize, label, "", disabled, 0);
+        }
+    });
+    if command == EM_SETSEL as usize {
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+    } else if command != 0 {
+        SendMessageW(edit, command as u32, 0, 0);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn font_menu_previews_are_measured_in_their_own_font() {
@@ -285,7 +329,7 @@ pub(crate) unsafe fn copy(owner: H, value: &str) -> bool {
 }
 impl App {
     pub fn rename_from_sidebar(&mut self, id: &str, previous: &str) {
-        let Some(values) = form::show_themed(
+        let Some(values) = form::show(
             self.w,
             "Rename chat",
             vec![form::Field::text("Chat name", previous)],
@@ -468,10 +512,10 @@ impl App {
                         "thread/delete",
                     )
                 };
-                if MessageBoxW(
+                if form::message(
                     self.w,
-                    wide(message).as_ptr(),
-                    wide(&text(self.heading)).as_ptr(),
+                    message,
+                    &text(self.heading),
                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                 ) == IDYES
                 {
