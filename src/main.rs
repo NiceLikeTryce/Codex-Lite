@@ -131,6 +131,21 @@ unsafe fn acknowledge_app_click(owner: H, message: &MSG) {
     APP.with(|state| {
         if let Ok(mut state) = state.try_borrow_mut() {
             if let Some(app) = state.as_mut() {
+                // A sidebar click that opens another chat is acknowledged by
+                // select() once that chat becomes current.
+                if message.hwnd == app.list
+                    && matches!(message.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+                    && !app.starting_turn()
+                    && !app.extra.scheduled_window
+                    && !scrollbar::sidebar_scrollbar_at(app.list, message.lParam)
+                    && order::row_at(app.list, message.lParam)
+                        .and_then(|row| usize::try_from(order::item(app.list, row)).ok())
+                        .and_then(|row| app.rows.get(row))
+                        .is_some_and(|(id, _)| *id != app.selected)
+                {
+                    COMPLETION_ACKNOWLEDGED.set(false);
+                    return;
+                }
                 app.acknowledge_completions();
             }
         }
@@ -2120,14 +2135,13 @@ impl App {
         if self.starting_turn() {
             return;
         }
-        let cleared_selected = self.completed_chats.remove(&self.selected);
+        let cleared_next = self.completed_chats.remove(&id);
         if !id.is_empty() && id == self.selected {
-            if cleared_selected {
+            if cleared_next {
                 self.rebuild_list();
             }
             return;
         }
-        let cleared_next = self.completed_chats.remove(&id);
         self.cancel_writer_retry();
         self.show_steer_feedback("");
         self.initial_list = false;
@@ -2226,13 +2240,12 @@ impl App {
             self.info("Loading chat…");
             self.read_recent_chat();
         }
-        if cleared_selected || cleared_next {
+        if cleared_next {
             self.rebuild_list();
         }
     }
     fn acknowledge_completions(&mut self) {
-        if COMPLETION_ACKNOWLEDGED.replace(false) && !self.completed_chats.is_empty() {
-            self.completed_chats.clear();
+        if COMPLETION_ACKNOWLEDGED.replace(false) && self.completed_chats.remove(&self.selected) {
             self.rebuild_list();
         }
     }
@@ -5273,7 +5286,7 @@ mod tests {
     }
 
     #[test]
-    fn app_clicks_clear_completion_dots_and_chat_rows_still_focus_the_composer() {
+    fn app_clicks_clear_only_the_current_chat_and_chat_rows_still_focus_the_composer() {
         unsafe {
             let window = CreateWindowExW(
                 0,
@@ -5316,9 +5329,7 @@ mod tests {
             UnhookWindowsHookEx(hook);
             CLICK_OWNER.set(0);
             let mut app = APP.with(|state| state.borrow_mut().take().unwrap());
-            assert!(app.completed_chats.is_empty());
-            app.update_completion_badge("Third", true);
-            assert!(app.completed_chats.contains("Third"));
+            assert_eq!(app.completed_chats, ["Second", "Third"].map(str::to_owned).into());
             let selection = SendMessageW(app.list, LB_GETCURSEL, 0, 0);
             let mut item: RECT = zeroed();
             assert!(
@@ -5351,7 +5362,7 @@ mod tests {
             assert!(!app.completed_chats.contains("First"));
             assert_eq!(app.selected, "First");
 
-            app.completed_chats.insert("First".to_owned());
+            app.update_completion_badge("First", true);
             let active = RunningChat {
                 history: History::default(),
                 turn: "running".into(),
@@ -5360,9 +5371,19 @@ mod tests {
                 inherited: Choice::default(),
             };
             app.background.insert("Fourth".to_owned(), active);
+            let second = (0..SendMessageW(app.list, LB_GETCOUNT, 0, 0))
+                .find(|&row| order::item(app.list, row) == 1)
+                .unwrap();
+            let list = app.list;
+            assert_ne!(SendMessageW(list, LB_GETITEMRECT, second as usize, &mut item as *mut _ as isize), LB_ERR as isize);
+            APP.with(|state| *state.borrow_mut() = Some(app));
+            let click = (((item.top + item.bottom) / 2) as isize) << 16 | 5;
+            acknowledge_app_click(window, &MSG { hwnd: list, message: WM_LBUTTONDOWN, lParam: click, ..zeroed() });
+            let mut app = APP.with(|state| state.borrow_mut().take().unwrap());
+            assert!(app.completed_chats.contains("First"));
             app.select("Second".to_owned());
             assert_eq!(app.selected, "Second");
-            assert_eq!(app.completed_chats, ["Third".to_owned()].into());
+            assert_eq!(app.completed_chats, ["First", "Third"].map(str::to_owned).into());
             assert!(app.chat_running("Fourth"));
             DestroyWindow(window);
         }

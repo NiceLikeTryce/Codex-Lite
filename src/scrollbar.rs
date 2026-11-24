@@ -125,6 +125,16 @@ struct SidebarTrack {
     thumb_height: i32,
 }
 
+pub(super) unsafe fn sidebar_scrollbar_at(list: H, point: isize) -> bool {
+    snapshot(list).is_some_and(|bar| bar.hover || bar.opacity > 0)
+        && sidebar_track(list).is_some_and(|track| {
+            let x = point as i16 as i32;
+            let y = (point >> 16) as i16 as i32;
+            (track.bounds.left..track.bounds.right).contains(&x)
+                && (0..track.bounds.bottom).contains(&y)
+        })
+}
+
 unsafe fn sidebar_track(list: H) -> Option<SidebarTrack> {
     let mut bounds: RECT = zeroed();
     if GetClientRect(list, &mut bounds) == 0

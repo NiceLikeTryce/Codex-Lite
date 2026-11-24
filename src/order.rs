@@ -139,6 +139,19 @@ pub unsafe fn item(list: H, index: isize) -> isize {
         SendMessageW(list, LB_GETITEMDATA, index as usize, 0)
     }
 }
+
+pub unsafe fn row_at(list: H, point: isize) -> Option<isize> {
+    let hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, point);
+    if hit >> 16 != 0 {
+        return None;
+    }
+    let row = hit & 65535;
+    let mut rect: RECT = zeroed();
+    let y = (point >> 16) as i16 as i32;
+    (SendMessageW(list, LB_GETITEMRECT, row as usize, &mut rect as *mut _ as isize) >= 0
+        && (rect.top..rect.bottom).contains(&y))
+        .then_some(row)
+}
 pub unsafe extern "system" fn group_keys(
     h: H,
     m: u32,
@@ -163,33 +176,14 @@ pub unsafe extern "system" fn group_keys(
         return 0;
     }
     if m == WM_LBUTTONUP {
-        let hit = SendMessageW(h, LB_ITEMFROMPOINT, 0, l);
         let selected = SendMessageW(h, LB_GETCURSEL, 0, 0);
         let row = item(h, selected);
-        if hit == selected && row >= 0 {
-            let mut rect: RECT = std::mem::zeroed();
-            let y = (l >> 16) as i16 as i32;
-            if SendMessageW(
-                h,
-                LB_GETITEMRECT,
-                selected as usize,
-                &mut rect as *mut _ as isize,
-            ) >= 0
-                && (rect.top..rect.bottom).contains(&y)
-            {
-                PostMessageW(GetParent(h), FOCUS_COMPOSER, h as usize, row);
-            }
+        if row >= 0 && row_at(h, l) == Some(selected) {
+            PostMessageW(GetParent(h), FOCUS_COMPOSER, h as usize, row);
         }
     }
     let index = match m {
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            let hit = SendMessageW(h, LB_ITEMFROMPOINT, 0, l);
-            if hit >> 16 != 0 {
-                -1
-            } else {
-                hit & 65535
-            }
-        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => row_at(h, l).unwrap_or(-1),
         WM_KEYDOWN if matches!(w, 13 | 32 | 37 | 39) => SendMessageW(h, LB_GETCURSEL, 0, 0),
         _ => -1,
     };
