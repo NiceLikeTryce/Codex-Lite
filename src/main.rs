@@ -95,7 +95,7 @@ const LIST: usize = 103;
 const MORE: usize = 104;
 const DIFF: usize = 106;
 const SEND: usize = 107;
-const STOP: usize = 108;
+const TURN_ACTION: usize = 108;
 const MODEL: usize = 110;
 const NAV_TITLE: usize = 120;
 const HEADING: usize = 121;
@@ -883,8 +883,7 @@ impl App {
             (JUMP_LATEST, "↓  Jump to latest"),
             (MODEL, "Model and strength"),
             (MORE, "More chats"),
-            (SEND, "Send"),
-            (STOP, "Stop"),
+            (TURN_ACTION, "Send"),
         ]
         .into_iter()
         .chain((0..CHIP_LIMIT).map(|i| (CHIP_BASE + i, "")))
@@ -892,7 +891,7 @@ impl App {
             let button = control(w, "BUTTON", s, WS_TABSTOP | BS_OWNERDRAW as u32, id, font);
             if matches!(
                 id,
-                MODEL | OPTIONS | PLUS | SEND | STOP | SIDEBAR_TOGGLE | JUMP_LATEST
+                MODEL | OPTIONS | PLUS | TURN_ACTION | SIDEBAR_TOGGLE | JUMP_LATEST
             ) {
                 appearance::install_hover(button);
             }
@@ -1360,9 +1359,7 @@ impl App {
                     rect.bottom - rect.top,
                 );
             }
-            for id in [SEND, STOP] {
-                mv(self.btn(id), right - 49, toolbar_y - 2, 34, 34);
-            }
+            mv(self.btn(TURN_ACTION), right - 49, toolbar_y - 2, 34, 34);
         }
         let flags = SWP_NOZORDER
             | SWP_NOACTIVATE
@@ -1897,6 +1894,11 @@ impl App {
             // The picker handler still waits for the selected chat to be ready.
             let enabled = self.online && can_switch && !self.catalog.is_empty();
             let asking = self.question_panel.visible();
+            let action = self.btn(TURN_ACTION);
+            let label = if self.busy { "Stop" } else { "Send" };
+            if text(action) != label {
+                set(action, label);
+            }
             if (GetWindowLongPtrW(self.input, GWL_STYLE) & WS_VISIBLE as isize != 0) == asking {
                 ShowWindow(self.input, if asking { SW_HIDE } else { SW_SHOWNA });
             }
@@ -1905,14 +1907,13 @@ impl App {
                     continue;
                 }
                 let yes = match *id {
-                    SEND => {
+                    TURN_ACTION if self.busy => !self.live_turn.is_empty(),
+                    TURN_ACTION => {
                         self.online
-                            && !self.busy
                             && !self.loading
                             && (GetWindowTextLengthW(self.input) > 0
                                 || !self.extra.draft.items.is_empty())
                     }
-                    STOP => !self.live_turn.is_empty() && self.busy,
                     MODEL => enabled,
                     MORE => self.online && can_switch && self.cursor.is_some(),
                     _ => true,
@@ -1921,9 +1922,7 @@ impl App {
                     MORE => self.cursor.is_some()
                         && appearance::sidebar_motion_width(self.w)
                             .map_or_else(|| !appearance::sidebar_collapsed(self.w), |width| width > 0),
-                    STOP => !asking && self.busy,
-                    SEND => !asking && !self.busy,
-                    PLUS | MODEL => !asking,
+                    PLUS | MODEL | TURN_ACTION => !asking,
 
                     _ => true,
                 };
@@ -1948,12 +1947,10 @@ impl App {
             EnableWindow(self.list, can_switch as i32);
             EnableWindow(self.heading, 1);
             EnableWindow(self.project_label, self.can_edit_turn_options() as i32);
-            SendMessageW(
-                self.input,
-                EM_SETREADONLY,
-                (self.busy && !self.can_follow_up()) as usize,
-                0,
-            );
+            let readonly = self.busy && !self.can_follow_up();
+            if (GetWindowLongPtrW(self.input, GWL_STYLE) & ES_READONLY as isize != 0) != readonly {
+                SendMessageW(self.input, EM_SETREADONLY, readonly as usize, 0);
+            }
         }
     }
     fn can_new_chat(&self) -> bool {
@@ -2624,6 +2621,7 @@ impl App {
                     .prepend_history
                     .then(|| surface::line_top(self.output, first))
                     .flatten();
+                scrollbar::begin_update(self.output, false);
                 SendMessageW(self.output, WM_SETREDRAW, 0, 0);
                 let (rtf, picture_rows, prompts_without_copy) = if self.diff_mode {
                     self.transcript_actions.clear();
@@ -2723,6 +2721,7 @@ impl App {
                 if (GetWindowLongPtrW(self.output, GWL_STYLE) & WS_VISIBLE as isize != 0) != show {
                     ShowWindow(self.output, if show { SW_SHOWNA } else { SW_HIDE });
                 }
+                scrollbar::end_update(self.output);
                 if self.shows_wallpaper != empty {
                     self.shows_wallpaper = empty;
                     self.layout();
@@ -2820,7 +2819,8 @@ impl App {
                 self.dirty = true;
             }
             SEND => self.send(),
-            STOP if !self.live_turn.is_empty() => self.req(
+            TURN_ACTION if !self.busy => self.send(),
+            TURN_ACTION if !self.live_turn.is_empty() => self.req(
                 Pending::Stop(self.selected.clone()),
                 "turn/interrupt",
                 json!({"threadId":self.selected,"turnId":self.live_turn}),
@@ -4807,6 +4807,60 @@ mod tests {
             app.response(read, &json!({"result":{"thread":{"id":"picker-test-target","model":"a"}}}));
             assert_eq!(text(picker), "Alpha");
             DestroyWindow(w);
+        }
+    }
+
+    #[test]
+    fn send_and_stop_repaint_one_visible_composer_button() {
+        unsafe extern "system" fn count_visibility(
+            window: H, message: u32, w: usize, l: isize, _: usize, count: usize,
+        ) -> isize {
+            if message == WM_SHOWWINDOW {
+                *(count as *mut usize) += 1;
+            }
+            windows_sys::Win32::UI::Shell::DefSubclassProc(window, message, w, l)
+        }
+        unsafe {
+            let window = make_resume_test_window();
+            let mut app = App::new(window, Server::launch(0).unwrap());
+            app.online = true;
+            app.resumed = true;
+            app.selected = "turn-action-test".into();
+            app.layout();
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            set(app.input, "Test prompt.");
+            app.render();
+            let button = app.btn(TURN_ACTION);
+            let mut visibility = 0usize;
+            windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                button, Some(count_visibility), 1, &mut visibility as *mut _ as usize,
+            );
+            let mut initial: RECT = zeroed();
+            GetWindowRect(button, &mut initial);
+            assert_ne!(IsWindowVisible(button), 0);
+            assert_eq!(text(button), "Send");
+            app.action(TURN_ACTION, 0);
+            assert!(matches!(app.pending.get(&app.seq), Some(Pending::Send)));
+            assert_eq!(text(button), "Stop");
+            app.response(app.seq, &json!({"result":{"turn":{"id":"live"}}}));
+            app.render();
+            let dc = GetDC(button);
+            let erased = SendMessageW(button, WM_ERASEBKGND, dc as usize, 0);
+            ReleaseDC(button, dc);
+            assert_eq!(erased, 1);
+            app.action(TURN_ACTION, 0);
+            assert!(matches!(app.pending.get(&app.seq), Some(Pending::Stop(_))));
+            app.event(json!({"method":"turn/completed","params":{
+                "threadId":"turn-action-test","turn":{"id":"live","status":"interrupted"}
+            }}));
+            app.render();
+            let mut final_bounds: RECT = zeroed();
+            GetWindowRect(button, &mut final_bounds);
+            assert_ne!(IsWindowVisible(button), 0);
+            assert_ne!(EqualRect(&initial, &final_bounds), 0);
+            assert_eq!(text(button), "Send");
+            assert_eq!(visibility, 0);
+            DestroyWindow(window);
         }
     }
 
@@ -6943,7 +6997,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 assert_eq!(steering.right, boxes[1].1 - 12);
                 assert!(status.right < steering.left);
                 assert_eq!(bounds(app.btn(PLUS)).left, boxes[1].0 + 3);
-                assert_eq!(bounds(app.btn(SEND)).right, boxes[1].1 - 14);
+                assert_eq!(bounds(app.btn(TURN_ACTION)).right, boxes[1].1 - 14);
                 let mut far_right = POINT {
                     x: client.right,
                     y: 0,

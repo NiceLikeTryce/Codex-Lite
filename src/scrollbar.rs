@@ -370,10 +370,10 @@ unsafe fn sync(h: H, scroll: bool, hover_event: Option<bool>) {
         appearance::invalidate_sidebar_toggle(GetParent(h));
     }
 }
-pub unsafe fn begin_sidebar_update(list: H, structural: bool) {
+pub unsafe fn begin_update(control: H, structural: bool) {
     let overlay = BARS.with(|bars| {
         let mut bars = bars.borrow_mut();
-        let bar = bars.get_mut(&list)?;
+        let bar = bars.get_mut(&control)?;
         bar.updating = true;
         if structural {
             bar.active = None;
@@ -392,13 +392,13 @@ pub unsafe fn begin_sidebar_update(list: H, structural: bool) {
     }
 }
 
-pub unsafe fn end_sidebar_update(list: H) {
+pub unsafe fn end_update(control: H) {
     BARS.with(|bars| {
-        if let Some(bar) = bars.borrow_mut().get_mut(&list) {
+        if let Some(bar) = bars.borrow_mut().get_mut(&control) {
             bar.updating = false;
         }
     });
-    sync(list, false, None);
+    sync(control, false, None);
 }
 
 unsafe fn sidebar_scroll_message(list: H, message: u32, w: usize, l: isize) -> Option<isize> {
@@ -758,10 +758,10 @@ mod fade_tests {
             SendMessageW(list, WM_VSCROLL, SB_PAGEDOWN as usize, 0);
             assert!(SendMessageW(list, LB_GETTOPINDEX, 0, 0) > original);
             assert_eq!(snapshot(list).unwrap().opacity, 255);
-            begin_sidebar_update(list, true);
+            begin_update(list, true);
             SendMessageW(list, WM_NCPAINT, 1, 0);
             sync(list, true, Some(true));
-            end_sidebar_update(list);
+            end_update(list);
             assert_eq!(snapshot(list).unwrap().opacity, 0);
             assert_eq!(IsWindowVisible(bar.overlay), 0);
             SendMessageW(list, WM_VSCROLL, SB_PAGEUP as usize, 0);

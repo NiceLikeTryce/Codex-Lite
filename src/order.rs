@@ -308,7 +308,7 @@ impl App {
         unsafe {
             let top = SendMessageW(self.list, LB_GETTOPINDEX, 0, 0);
             let visible = GetWindowLongPtrW(self.list, GWL_STYLE) & WS_VISIBLE as isize != 0;
-            scrollbar::begin_sidebar_update(self.list, structural);
+            scrollbar::begin_update(self.list, structural);
             if visible {
                 SendMessageW(self.list, WM_SETREDRAW, 0, 0);
             }
@@ -416,7 +416,7 @@ impl App {
             if visible {
                 SendMessageW(self.list, WM_SETREDRAW, 1, 0);
             }
-            scrollbar::end_sidebar_update(self.list);
+            scrollbar::end_update(self.list);
             InvalidateRect(self.list, std::ptr::null(), 0);
             appearance::invalidate_sidebar_toggle(self.w);
         }

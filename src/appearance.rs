@@ -252,7 +252,7 @@ unsafe fn draw_model_button(dc: HDC, rect: RECT, control: H, disabled: bool, hig
     SelectObject(dc, font);
 }
 
-unsafe fn paint_model_button(dc: HDC, rect: RECT, control: H, disabled: bool, strength: u32) {
+unsafe fn paint_buffered(dc: HDC, rect: RECT, draw: impl Fn(HDC, RECT)) {
     let bounds = RECT {
         left: 0,
         top: 0,
@@ -264,7 +264,7 @@ unsafe fn paint_model_button(dc: HDC, rect: RECT, control: H, disabled: bool, st
         let bitmap = CreateCompatibleBitmap(dc, bounds.right, bounds.bottom);
         if bitmap != 0 {
             let old = SelectObject(memory, bitmap);
-            draw_model_button(memory, bounds, control, disabled, strength);
+            draw(memory, bounds);
             let painted = BitBlt(
                 dc, rect.left, rect.top, bounds.right, bounds.bottom, memory, 0, 0, SRCCOPY,
             );
@@ -278,7 +278,7 @@ unsafe fn paint_model_button(dc: HDC, rect: RECT, control: H, disabled: bool, st
             DeleteDC(memory);
         }
     }
-    draw_model_button(dc, rect, control, disabled, strength);
+    draw(dc, rect);
 }
 
 unsafe fn draw_context(dc: HDC, rect: RECT, percent: f32) {
@@ -1118,7 +1118,7 @@ unsafe extern "system" fn hover_proc(
         Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
         Shell::{DefSubclassProc, RemoveWindowSubclass},
     };
-    if GetDlgCtrlID(h) as usize == MODEL {
+    if matches!(GetDlgCtrlID(h) as usize, MODEL | TURN_ACTION) {
         match message {
             WM_ERASEBKGND => return 1,
             WM_SETTEXT => {
@@ -1821,17 +1821,30 @@ pub unsafe fn draw(b: isize) -> isize {
         } else {
             0
         };
-        paint_model_button(dc, rect, item.hwndItem, disabled, strength);
+        paint_buffered(dc, rect, |dc, rect| {
+            draw_model_button(dc, rect, item.hwndItem, disabled, strength);
+        });
         return 1;
-    } else if matches!(id, SEND | STOP) {
-        fill(dc, rect, COMPOSER);
+    } else if id == TURN_ACTION {
+        let stop = text(item.hwndItem) == "Stop";
         let tone = if selected || hovered { ACCENT } else { INK };
-        if draw_send(dc, rect, tone, disabled, id == STOP) {
-            return 1;
-        }
-        label = wide(if id == STOP { "■" } else { "↑" });
-        SetTextColor(dc, theme::color(INK));
-        flags = DT_CENTER;
+        paint_buffered(dc, rect, |dc, mut bounds| {
+            fill(dc, bounds, COMPOSER);
+            if !draw_send(dc, bounds, tone, disabled, stop) {
+                let old = SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0));
+                SetTextColor(dc, theme::color(INK));
+                SetBkMode(dc, TRANSPARENT as i32);
+                DrawTextW(
+                    dc,
+                    wide(if stop { "■" } else { "↑" }).as_ptr(),
+                    -1,
+                    &mut bounds,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                SelectObject(dc, old);
+            }
+        });
+        return 1;
     } else if id == LIST {
         backdrop(dc, rect, item.hwndItem, true);
         if item.itemID == u32::MAX {
@@ -1933,15 +1946,8 @@ pub unsafe fn draw(b: isize) -> isize {
         flags = DT_LEFT;
     } else {
         let sidebar = matches!(id, OPTIONS | MORE) && !sidebar_collapsed(GetParent(item.hwndItem));
-        let primary = id == SEND;
         let active = GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) == 1;
-        let outer = if sidebar {
-            NAV
-        } else if id == SEND || id == STOP {
-            SURFACE
-        } else {
-            CANVAS
-        };
+        let outer = if sidebar { NAV } else { CANVAS };
         if matches!(id, OPTIONS | MORE) {
             backdrop(dc, rect, item.hwndItem, sidebar)
         } else {
@@ -1951,8 +1957,6 @@ pub unsafe fn draw(b: isize) -> isize {
             (NAV, rgb(155, 176, 180), rgb(51, 75, 83))
         } else if disabled {
             (CANVAS, rgb(123, 138, 142), EDGE)
-        } else if primary {
-            (INK, CANVAS, INK)
         } else if active {
             (rgb(18, 70, 83), rgb(160, 251, 241), rgb(54, 139, 151))
         } else if sidebar {
