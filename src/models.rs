@@ -148,6 +148,42 @@ impl Model {
         })
     }
 }
+
+fn strength_order(id: &str) -> (u8, std::cmp::Reverse<[u32; 3]>) {
+    let mut parts = id.strip_prefix("gpt-").unwrap_or("").split('-');
+    let mut version = [0; 3];
+    if let Some(number) = parts.next() {
+        for (target, part) in version.iter_mut().zip(number.split('.')) {
+            *target = part.parse().unwrap_or_default();
+        }
+    }
+    let family = parts.next().unwrap_or_default();
+    let family = if let Ok(minor) = family.parse::<u32>() {
+        version[1] = minor;
+        parts.next().unwrap_or_default()
+    } else {
+        family
+    };
+    let tier = match family {
+        "astra" => 0,
+        "sol" => 1,
+        "terra" => 2,
+        "luna" => 3,
+        _ => return (4, std::cmp::Reverse([0; 3])),
+    };
+    (tier, std::cmp::Reverse(version))
+}
+
+pub(super) fn rank_catalog(catalog: &mut [Model]) {
+    catalog.sort_by_cached_key(|model| strength_order(&model.key));
+}
+
+#[test]
+fn model_order_uses_family_and_sorts_new_versions_first() {
+    let mut ids = ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-7-codex", "gpt-6.0-astra", "gpt-6.4-astra", "gpt-6-10-sol"];
+    ids.sort_by_cached_key(|key| strength_order(key));
+    assert_eq!(ids, ["gpt-6.4-astra", "gpt-6.0-astra", "gpt-6-10-sol", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-7-codex"]);
+}
 fn title(s: &str) -> String {
     match s {
         "xhigh" => "Extra high".into(),

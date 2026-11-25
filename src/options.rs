@@ -412,6 +412,29 @@ unsafe fn selected_model(h: H) -> Option<String> {
     })
 }
 
+unsafe extern "system" fn slider_proc(window: H, message: u32, w: usize, l: isize, id: usize, _: usize) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    match message {
+        WM_ERASEBKGND => return 1,
+        WM_PRINTCLIENT => {
+            appearance::settings_slider(window, w as HDC);
+            return 0;
+        }
+        WM_PAINT => {
+            let mut paint: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(window, &mut paint);
+            appearance::settings_slider(window, dc);
+            EndPaint(window, &paint);
+            return 0;
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(window, Some(slider_proc), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(window, message, w, l)
+}
+
 unsafe fn toggle_model(h: H, draft: &mut Settings) {
     read_selections(h, draft);
     if let Some(key) = selected_model(h).filter(|key| key != &draft.general.model) {
@@ -424,9 +447,17 @@ unsafe fn toggle_model(h: H, draft: &mut Settings) {
 
 pub unsafe fn refresh_catalog(h: H, models: &[Model], draft: &mut Settings) {
     read_selections(h, draft);
+    let selected = selected_model(h);
     set_catalog(models);
     refresh_model_choices(h, &draft.general);
     refresh_model_rows(h, &draft.general);
+    SendDlgItemMessageW(
+        h,
+        MODEL_LIST,
+        LB_SETCURSEL,
+        selected.as_deref().and_then(|id| models.iter().position(|model| model.key == id)).unwrap_or(usize::MAX),
+        0,
+    );
 }
 
 unsafe fn dropdowns(h: H) -> *mut Dropdowns {
@@ -1231,6 +1262,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             );
             SendMessageW(bar, TBM_SETRANGE, 1, 100 << 16);
             SendMessageW(bar, TBM_SETPAGESIZE, 0, 10);
+            windows_sys::Win32::UI::Shell::SetWindowSubclass(bar, Some(slider_proc), id as usize, 0);
             let edit = make(
                 "EDIT",
                 "",
@@ -2073,6 +2105,46 @@ pub const TEMPLATE: [u32; 6] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_sliders_match_appearance_after_dark_and_light_switches() {
+        unsafe {
+            let mut draft = Settings::default();
+            let pane = CreateDialogIndirectParamW(
+                GetModuleHandleW(std::ptr::null()), TEMPLATE.as_ptr().cast(), 0,
+                Some(dialog), &mut draft as *mut _ as isize,
+            );
+            assert_ne!(pane, 0);
+            let screen = GetDC(0);
+            let dc = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, 360, 80);
+            let old = SelectObject(dc, bmp);
+            let original = theme::current();
+            let mut colors = Vec::new();
+            for preset in [0, theme::LIGHT_PRESET, 0] {
+                draft.apply_preset(preset);
+                theme::test_palette(draft.clone());
+                section(pane, GENERAL);
+                navigate(pane, APPEARANCE);
+                let color = theme::color(appearance::COMPOSER);
+                for id in [TRANSPARENCY, BLUR] {
+                    let slider = GetDlgItem(pane, id);
+                    SendMessageW(slider, WM_PRINTCLIENT, dc as usize, PRF_CLIENT as isize);
+                    assert_eq!(GetPixel(dc, 0, 0), color);
+                }
+                colors.push(color);
+            }
+            assert_ne!(colors[0], colors[1]);
+            assert_eq!(colors[0], colors[2]);
+            theme::test_palette(original);
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            ReleaseDC(0, screen);
+            DestroyWindow(pane);
+        }
+    }
+
     #[test]
     fn options_dialog_initializes_and_reset_restores_defaults() {
         unsafe {

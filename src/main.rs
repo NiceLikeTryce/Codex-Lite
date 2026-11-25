@@ -3103,6 +3103,7 @@ impl App {
             Pending::Models => {
                 self.catalog
                     .extend(entries(&v["data"]).filter_map(Model::parse));
+                models::rank_catalog(&mut self.catalog);
                 if let Some(next) = v["nextCursor"].as_str() {
                     self.req(
                         Pending::Models,

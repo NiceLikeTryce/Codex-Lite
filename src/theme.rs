@@ -794,6 +794,11 @@ pub fn completion_alerts() -> CompletionAlerts {
 pub fn current() -> Settings {
     THEME.with(|t| t.borrow().settings.clone())
 }
+
+#[cfg(test)]
+pub(super) fn test_palette(settings: Settings) {
+    THEME.with(|theme| *theme.borrow_mut() = Theme::new(settings).unwrap());
+}
 pub fn placement() -> (usize, i32, i32) {
     THEME.with(|t| {
         let t = t.borrow();

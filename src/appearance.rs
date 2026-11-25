@@ -2051,6 +2051,28 @@ pub unsafe fn options_color(dc: HDC) -> isize {
     brush(dc, COMPOSER)
 }
 
+pub unsafe fn settings_slider(window: H, dc: HDC) {
+    let mut area: RECT = zeroed();
+    GetClientRect(window, &mut area);
+    fill(dc, area, COMPOSER);
+    let mut track: RECT = zeroed();
+    let mut thumb: RECT = zeroed();
+    SendMessageW(window, TBM_GETCHANNELRECT, 0, (&mut track as *mut RECT) as isize);
+    SendMessageW(window, TBM_GETTHUMBRECT, 0, (&mut thumb as *mut RECT) as isize);
+    let midpoint = (track.top + track.bottom) / 2;
+    track.top = midpoint - 2;
+    track.bottom = midpoint + 2;
+    fill(dc, track, EDGE);
+    let enabled = GetWindowLongPtrW(window, GWL_STYLE) & WS_DISABLED as isize == 0;
+    if enabled {
+        let position = ((thumb.left + thumb.right) / 2).clamp(track.left, track.right.max(track.left));
+        fill(dc, RECT { right: position, ..track }, ACCENT);
+    }
+    thumb.top = midpoint - 6;
+    thumb.bottom = midpoint + 6;
+    fill(dc, thumb, if enabled { INK } else { MUTED });
+}
+
 pub unsafe fn popup_chrome(window: H) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     let dark = (!theme::is_light()) as i32;
