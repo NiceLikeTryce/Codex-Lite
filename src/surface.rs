@@ -497,11 +497,13 @@ fn inside(rect: RECT, point: POINT) -> bool {
     point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
 }
 
-unsafe fn text_cursor_at(edit: H, point: POINT, inline: bool) -> *const u16 {
+pub(super) unsafe fn text_cursor_at(edit: H, point: POINT, inline: bool) -> *const u16 {
     if inline || copy_button(edit, point).is_some_and(|button| inside(button, point)) {
         IDC_HAND
     } else if blank_margin(edit, point) {
         IDC_ARROW
+    } else if document::blue_text_at(edit, point) {
+        IDC_HAND
     } else {
         IDC_IBEAM
     }

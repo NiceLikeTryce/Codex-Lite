@@ -483,10 +483,7 @@ impl InlineTarget {
     }
 }
 
-pub unsafe fn color_inline_action(edit: H, work: InlineTarget, hover: bool) -> bool {
-    if work.is_code() {
-        return true;
-    }
+unsafe fn text_document(edit: H) -> Option<windows::Win32::UI::Controls::RichEdit::ITextDocument> {
     use windows::{
         core::{IUnknown, Interface},
         Win32::UI::Controls::RichEdit::{ITextDocument, EM_GETOLEINTERFACE},
@@ -494,12 +491,72 @@ pub unsafe fn color_inline_action(edit: H, work: InlineTarget, hover: bool) -> b
     let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
     if SendMessageW(edit, EM_GETOLEINTERFACE, 0, &mut raw as *mut _ as isize) == 0 || raw.is_null()
     {
+        return None;
+    }
+    IUnknown::from_raw(raw).cast::<ITextDocument>().ok()
+}
+
+pub(super) unsafe fn blue_text_at(edit: H, point: POINT) -> bool {
+    let Some(document) = text_document(edit) else {
+        return false;
+    };
+    let character = SendMessageW(edit, EM_CHARFROMPOS, 0, &point as *const _ as isize) as i32;
+    if character < 0 {
         return false;
     }
-    let object = IUnknown::from_raw(raw);
-    let font = object
-        .cast::<ITextDocument>()
-        .and_then(|document| document.Range(work.first, work.last))
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(edit).max(96) as f32;
+    let position = |index: i32| {
+        let mut location: POINT = zeroed();
+        SendMessageW(
+            edit,
+            EM_POSFROMCHAR,
+            &mut location as *mut _ as usize,
+            index as isize,
+        );
+        location
+    };
+    // Rich Edit reports the nearest caret boundary, so check the character
+    // on either side and verify the pointer is actually over its text.
+    for index in [character, character - 1]
+        .into_iter()
+        .filter(|&index| index >= 0)
+    {
+        let left = position(index);
+        let right = position(index + 1);
+        if point.x < left.x || point.y < left.y || (left.y == right.y && point.x >= right.x) {
+            continue;
+        }
+        let Ok(range) = document.Range(index, index + 1) else {
+            continue;
+        };
+        let Ok(font) = range.GetFont() else { continue };
+        let Ok(color) = font.GetForeColor() else {
+            continue;
+        };
+        let (r, g, b) = (color & 255, (color >> 8) & 255, (color >> 16) & 255);
+        let blue = color == link_color() as i32 || (b > 90 && b > r + 30 && b > g + 20);
+        if !blue {
+            continue;
+        }
+        let size = font.GetSize().unwrap_or(12.0) * dpi / 72.0;
+        if point.y < left.y + (size * 1.25).ceil() as i32
+            && (left.y == right.y || point.x < left.x + size.ceil() as i32)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub unsafe fn color_inline_action(edit: H, work: InlineTarget, hover: bool) -> bool {
+    if work.is_code() {
+        return true;
+    }
+    let Some(document) = text_document(edit) else {
+        return false;
+    };
+    let font = document
+        .Range(work.first, work.last)
         .and_then(|range| range.GetFont());
     let color = if hover {
         theme::color(223 | (242 << 8) | (248 << 16))
@@ -606,11 +663,8 @@ fn header() -> String {
         (bubble >> 8) & 255,
         (bubble >> 16) & 255
     );
-    let (red, green, blue) = if theme::is_light() {
-        (0, 88, 188)
-    } else {
-        (91, 165, 255)
-    };
+    let color = link_color();
+    let (red, green, blue) = (color & 255, (color >> 8) & 255, (color >> 16) & 255);
     let _ = write!(out, r"\red{red}\green{green}\blue{blue};");
     let shade = work_color();
     let _ = write!(
@@ -661,6 +715,14 @@ fn header() -> String {
     );
     out.push('}');
     out
+}
+
+fn link_color() -> u32 {
+    if theme::is_light() {
+        0x00bc5800
+    } else {
+        0x00ffa55b
+    }
 }
 
 fn work_color() -> u32 {

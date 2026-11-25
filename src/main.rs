@@ -6294,6 +6294,26 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
     }
 
     #[test]
+    fn transcript_links_show_the_pointing_hand_cursor() {
+        unsafe {
+            let window = make_resume_test_window();
+            let mut app = App::new(window, Server::launch(0).unwrap());
+            app.layout();
+            app.history.update(
+                "reply", "Codex", "Read [the article](https://example.com) today.", false,
+            );
+            app.render();
+            let edit = app.output;
+            for (label, expected) in [("the article", IDC_HAND), ("today", IDC_IBEAM)] {
+                let pos = transcript_position(edit, label);
+                let point = POINT { x: pos.x + 2, y: pos.y + 3 };
+                assert_eq!(surface::text_cursor_at(edit, point, false), expected, "{label}");
+            }
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
     fn content_hover_keeps_text_cursor_without_searching_the_transcript() {
         unsafe extern "system" fn count_searches(
             h: H, message: u32, w: usize, l: isize, _: usize, count: usize,
