@@ -19,7 +19,7 @@ const SCALE_PROPERTY: &str = "CodexLiteSettingsScale";
 const FONT_PROPERTY: &str = "CodexLiteOptionsFont";
 const GENERAL: i32 = 2244;
 const APPEARANCE: i32 = 2245;
-const WALLPAPER: i32 = 2246;
+const LEGACY_WALLPAPER_TAB: i32 = 2246;
 const ACCOUNT: i32 = 2247;
 const WORKFLOW: i32 = 2248;
 const CONNECTIONS: i32 = 2266;
@@ -73,11 +73,10 @@ pub const APPLIED: u32 = WM_APP + 32;
 pub const ACCOUNT_MANAGE: u32 = WM_APP + 34;
 pub const SHOW_ACCOUNT_ANALYTICS: u32 = WM_APP + 35;
 pub const RESTART: u32 = WM_APP + 36;
-const SECTIONS: [(i32, &str); 11] = [
+const SECTIONS: [(i32, &str); 10] = [
     (GENERAL, "General"),
     (MODELS, "Models"),
     (APPEARANCE, "Appearance"),
-    (WALLPAPER, "Wallpaper"),
     (NOTIFICATION_SECTION, "Notifications"),
     (PERSONALIZATION, "Personalization"),
     (WORKFLOW, "Workflow"),
@@ -575,6 +574,7 @@ unsafe extern "system" fn color_picker_hook(h: H, message: u32, w: usize, l: isi
     }
 }
 fn settings_tab(value: i32) -> Option<i32> {
+    let value = if value == LEGACY_WALLPAPER_TAB { APPEARANCE } else { value };
     SECTIONS.iter().any(|(id, _)| *id == value).then_some(value)
 }
 
@@ -1190,41 +1190,43 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             dropdown(id, 419, y, 255, choices);
         }
 
-        group.set(WALLPAPER as isize);
-        heading("Wallpaper");
-        label("Background image", 216, 72, 168);
+        group.set(APPEARANCE as isize);
+        heading("Appearance");
+        let wallpaper_heading = make("STATIC", "Wallpaper", SS_CENTERIMAGE | SS_NOPREFIX, 0, 452, 69, 222, 32);
+        SendMessageW(wallpaper_heading, WM_SETFONT, heading_font as usize, 0);
+        make("STATIC", "Background image", SS_CENTERIMAGE | SS_NOPREFIX, 0, 452, 106, 222, 22);
         make(
             "STATIC",
             "",
             SS_CENTERIMAGE | SS_PATHELLIPSIS | SS_NOPREFIX,
             IMAGE,
-            216,
-            105,
-            299,
-            30,
+            452,
+            132,
+            222,
+            22,
         );
-        button("Choose image…", PHOTO, 536, 105, 138);
-        button("Remove background", BACKGROUND, 216, 147, 175);
-        label("Placement", 406, 147, 76);
-        dropdown(PLACEMENT, 492, 147, 182, &theme::PLACEMENTS);
+        button("Choose image…", PHOTO, 452, 158, 222);
+        button("Remove background", BACKGROUND, 452, 194, 222);
+        label("Placement", 452, 231, 81);
+        dropdown(PLACEMENT, 537, 231, 137, &theme::PLACEMENTS);
         let cc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_BAR_CLASSES,
         };
         InitCommonControlsEx(&cc);
         for (id, value, caption, y) in [
-            (TRANSPARENCY, TRANS_VALUE, "Output transparency", 192),
-            (BLUR, BLUR_VALUE, "Output blur", 230),
+            (TRANSPARENCY, TRANS_VALUE, "Output transparency", 267),
+            (BLUR, BLUR_VALUE, "Output blur", 326),
         ] {
-            label(caption, 216, y, 168);
+            make("STATIC", caption, SS_CENTERIMAGE | SS_NOPREFIX, 0, 452, y, 222, 23);
             let bar = make(
                 "msctls_trackbar32",
                 "",
                 WS_TABSTOP | TBS_NOTICKS,
                 id,
-                419,
-                y,
-                178,
+                452,
+                y + 24,
+                149,
                 30,
             );
             SendMessageW(bar, TBM_SETRANGE, 1, 100 << 16);
@@ -1235,28 +1237,26 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
                 WS_TABSTOP | ES_RIGHT as u32 | ES_AUTOHSCROLL as u32,
                 value,
                 614,
-                y + 4,
+                y + 26,
                 56,
                 24,
             );
             SendMessageW(edit, EM_SETLIMITTEXT, 12, 0);
         }
-        group.set(APPEARANCE as isize);
-        heading("Appearance");
-        label("Theme", 216, 76, 191);
-        dropdown(PRESET, 419, 76, 255, &theme::PRESETS);
-        label("Use pointer cursors", 216, 112, 191);
-        dropdown(POINTER_CURSORS, 419, 112, 255, &["Off", "On"]);
+        label("Theme", 216, 76, 56);
+        dropdown(PRESET, 278, 76, 156, &theme::PRESETS);
+        label("Use pointer cursors", 216, 112, 146);
+        dropdown(POINTER_CURSORS, 367, 112, 67, &["Off", "On"]);
         for (i, caption) in LABELS.iter().enumerate() {
             let y = 148 + i as i32 * 36;
-            label(caption, 216, y, 191);
-            button("", COLORS + i as i32, 419, y, 255);
+            label(caption, 216, y, 80);
+            button("", COLORS + i as i32, 304, y, 130);
         }
-        label("Scrollbar color", 216, 328, 191);
-        button("", SCROLLBAR_COLOR, 419, 328, 156);
-        button("Use auto", SCROLLBAR_AUTO, 585, 328, 89);
-        button("Import theme…", IMPORT_THEME, 216, 364, 166);
-        button("Export theme…", EXPORT_THEME, 392, 364, 166);
+        make("STATIC", "Scrollbar color", SS_CENTERIMAGE | SS_NOPREFIX, 0, 216, 326, 218, 24);
+        button("", SCROLLBAR_COLOR, 216, 353, 125);
+        button("Use auto", SCROLLBAR_AUTO, 349, 353, 85);
+        button("Import theme…", IMPORT_THEME, 216, 400, 166);
+        button("Export theme…", EXPORT_THEME, 392, 400, 166);
 
         group.set(PERSONALIZATION as isize);
         heading("Personalization");
@@ -1397,8 +1397,11 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             (MODELS, GENERAL_EFFORT, "Default thinking strength"),
             (APPEARANCE, PRESET, "Theme preset"),
             (WORKFLOW, FOLLOW_UP, "Follow-up behavior"),
-            (WALLPAPER, BLUR_VALUE, "Output blur percentage"),
-            (WALLPAPER, TRANS_VALUE, "Output transparency percentage"),
+            (APPEARANCE, PHOTO, "Wallpaper background image"),
+            (APPEARANCE, BACKGROUND, "Remove wallpaper background"),
+            (APPEARANCE, PLACEMENT, "Wallpaper placement"),
+            (APPEARANCE, BLUR_VALUE, "Wallpaper output blur percentage"),
+            (APPEARANCE, TRANS_VALUE, "Wallpaper output transparency percentage"),
             (GENERAL, DEFAULT_WORKSPACE, "Default workspace folder"),
             (GENERAL, DATA_DIRECTORY, "App data folder"),
         ] {
@@ -2136,6 +2139,14 @@ mod tests {
                 assert_eq!(
                     GetWindowLongPtrW(GetDlgItem(h, id), GWLP_USERDATA),
                     MODELS as isize
+                );
+            }
+            assert_eq!(settings_tab(LEGACY_WALLPAPER_TAB), Some(APPEARANCE));
+            assert_eq!(GetDlgItem(h, LEGACY_WALLPAPER_TAB), 0);
+            for id in [PHOTO, BACKGROUND, PLACEMENT, TRANSPARENCY, BLUR] {
+                assert_eq!(
+                    GetWindowLongPtrW(GetDlgItem(h, id), GWLP_USERDATA),
+                    APPEARANCE as isize
                 );
             }
             for id in [
