@@ -11,6 +11,7 @@ mod followup;
 mod footer;
 mod form;
 mod frame;
+mod gallery;
 mod images;
 mod instance;
 mod models;
@@ -254,6 +255,7 @@ struct History {
     async_questions: HashMap<String, Vec<questions::AsyncQuestion>>,
     question_answers: HashMap<String, String>,
     prompt_images: HashMap<String, Vec<Option<std::rc::Rc<images::Thumbnail>>>>,
+    galleries: HashMap<String, images::Gallery>,
     older_cursor: Option<String>,
 }
 impl History {
@@ -356,6 +358,32 @@ impl History {
             self.compacting = true;
         }
     }
+    fn generated_image(&mut self, turn: &str, item: &Value) {
+        if strv(item, "type") != "imageGeneration" {
+            return;
+        }
+        let id = strv(item, "id");
+        if id.is_empty() {
+            return;
+        }
+        let key = format!("gallery:{}", if turn.is_empty() { id } else { turn });
+        if self
+            .galleries
+            .get(&key)
+            .is_some_and(|gallery| gallery.pictures.iter().any(|(existing, _)| existing == id))
+        {
+            return;
+        }
+        if let Some(image) = images::Generated::read(item) {
+            let gallery = self.galleries.entry(key.clone()).or_default();
+            let first = gallery.pictures.is_empty();
+            gallery.pictures.push((id.to_owned(), image));
+            if first {
+                self.update(&key, "Codex", "", false);
+            }
+        }
+    }
+
     fn live_item(&mut self, item: &Value) {
         if strv(item, "type") == "contextCompaction" {
             self.compacting = false;
@@ -367,6 +395,9 @@ impl History {
     }
     fn complete_turn(&mut self, turn: &Value) {
         self.compacting = false;
+        for item in entries(&turn["items"]) {
+            self.generated_image(strv(turn, "id"), item);
+        }
         let mut items: Vec<_> = entries(&turn["items"])
             .filter_map(ActivityItem::read)
             .collect();
@@ -441,7 +472,8 @@ impl History {
         };
         for turn in turns {
             for item in entries(&turn["items"]) {
-                h.item(item)
+                h.generated_image(strv(turn, "id"), item);
+                h.item(item);
             }
             if matches!(strv(turn, "status"), "completed" | "failed" | "interrupted") {
                 h.complete_turn(turn);
@@ -468,6 +500,7 @@ impl History {
         self.async_questions.extend(older.async_questions);
         self.question_answers.extend(older.question_answers);
         self.prompt_images.extend(older.prompt_images);
+        self.galleries.extend(older.galleries);
         self.older_cursor = older.older_cursor;
     }
     #[cfg(test)]
@@ -558,7 +591,11 @@ impl RunningChat {
                     .update(strv(params, "itemId"), "Codex", strv(params, "delta"), true)
             }
             "item/started" => self.history.start_item(&params["item"]),
-            "item/completed" => self.history.live_item(&params["item"]),
+            "item/completed" => {
+                let turn = params["turnId"].as_str().unwrap_or(&self.turn);
+                self.history.generated_image(turn, &params["item"]);
+                self.history.live_item(&params["item"]);
+            }
             "turn/diff/updated" => self.diff = strv(params, "diff").into(),
             _ => {}
         }
@@ -1655,6 +1692,18 @@ impl App {
 
     fn use_document_action(&mut self, action: document::Action) {
         match action {
+            document::Action::SelectImage(id, index) => {
+                let Some(gallery) = self.history.galleries.get_mut(&id) else {
+                    return;
+                };
+                if index >= gallery.pictures.len() || index == gallery.selected {
+                    return;
+                }
+                gallery.selected = index;
+                self.dirty = true;
+                self.render();
+            }
+            document::Action::ViewImage(_) => {}
             document::Action::OpenQuestion(item) => self.open_async_questions(&item),
             document::Action::OpenLink(url) => {
                 if document::web_url(&url) {
@@ -3472,6 +3521,8 @@ impl App {
             }
             "item/completed" => {
                 let was_compacting = self.history.compacting;
+                let turn = p["turnId"].as_str().unwrap_or(&self.live_turn);
+                self.history.generated_image(turn, &p["item"]);
                 self.history.live_item(&p["item"]);
                 if was_compacting != self.history.compacting {
                     self.show_running_status();
@@ -3721,10 +3772,18 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                 if let Ok(mut state) = state.try_borrow_mut() {
                     if let Some(app) = state.as_mut() {
                         if app.output == b {
+                            if let Some(action @ document::Action::ViewImage(_)) =
+                                app.transcript_actions.get(a).cloned()
+                            {
+                                app.deferred_transcript_action = Some((action, None));
+                                PostMessageW(w, TRANSCRIPT_ACTION, 0, 0);
+                                return;
+                            }
                             if let Some(
                                 action @ (document::Action::ToggleWork(_)
                                 | document::Action::CopyCode(_)
                                 | document::Action::CopyReply(_)
+                                | document::Action::SelectImage(..)
                                 | document::Action::SaveCode { .. }),
                             ) = app.transcript_actions.get(a).cloned()
                             {
@@ -3748,6 +3807,25 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
             let Some((action, menu)) = pending else {
                 return 0;
             };
+            if let document::Action::ViewImage(id) = &action {
+                let album = APP.with(|state| {
+                    let state = state.borrow();
+                    let album = state.as_ref()?.history.galleries.get(id)?;
+                    Some((album.pictures.clone(), album.selected))
+                });
+                if let Some((pictures, selected)) = album {
+                    let index = gallery::open(w, pictures, selected);
+                    APP.with(|state| {
+                        if let Some(app) = state.borrow_mut().as_mut() {
+                            app.use_document_action(document::Action::SelectImage(
+                                id.clone(),
+                                index,
+                            ));
+                        }
+                    });
+                }
+                return 0;
+            }
             if let (document::Action::OpenLink(url), None) = (&action, menu) {
                 // The modal loop can dispatch chat events. Keep APP unborrowed while it is open.
                 if !document::web_url(url) || !form::confirm_link(w, url) {
@@ -6184,6 +6262,49 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             assert_eq!(SendMessageW(app.list, LB_GETCOUNT, 0, 0), 1);
             assert_eq!(order::item(app.list, 0), 0);
             DestroyWindow(w);
+        }
+    }
+
+    #[test]
+    fn generated_images_survive_history_reload_and_can_switch_the_primary_preview() {
+        unsafe {
+            let window = make_resume_test_window();
+            let mut app = App::new(window, Server::launch(0).unwrap());
+            app.layout();
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            let path = images::test_clipboard_bitmap();
+            let image = |id| json!({
+                "type":"imageGeneration", "id":id, "status":"completed", "savedPath":path
+            });
+            app.history = History::load(&json!({"turns":[{"id":"turn-art","status":"completed","items":[
+                image("first"), image("second"),
+                {"type":"agentMessage","id":"reply","phase":"final_answer","text":"Two designs"}
+            ]}]}));
+            app.history.generated_image("turn-art", &image("first"));
+            app.dirty = true;
+            app.render();
+
+            let gallery = &app.history.galleries["gallery:turn-art"];
+            assert_eq!(gallery.pictures.len(), 2);
+            assert!(gallery.pictures[0].1.preview(true).is_some());
+            let anchors = document::image_anchors(app.output, 2);
+            assert_eq!(anchors.len(), 2);
+            assert!(app.transcript_actions.iter().any(|action| {
+                matches!(action, document::Action::ViewImage(id) if id == "gallery:turn-art")
+            }));
+            let second = app.transcript_actions.iter().position(|action| {
+                matches!(action, document::Action::SelectImage(id, 1) if id == "gallery:turn-art")
+            }).unwrap();
+            let mut point: POINT = zeroed();
+            SendMessageW(app.output, EM_POSFROMCHAR, &mut point as *mut POINT as usize, anchors[1].1);
+            point.x += 66 + document::PROMPT_IMAGE_GAP + 10;
+            point.y += document::PROMPT_IMAGE_TOP + 12;
+            assert_eq!(surface::picture_action_at(app.output, point), Some(second));
+            app.use_document_action(app.transcript_actions[second].clone());
+            assert_eq!(app.history.galleries["gallery:turn-art"].selected, 1);
+            assert!(text(app.output).contains("Two designs"));
+            DestroyWindow(window);
+            std::fs::remove_file(path).unwrap();
         }
     }
 

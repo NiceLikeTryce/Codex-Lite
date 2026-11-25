@@ -1,10 +1,10 @@
 use super::*;
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::VecDeque,
     fs, io,
     path::{Path, PathBuf, Prefix},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::OnceLock,
 };
 use windows::{core::Interface, Win32::System::Com::IStream};
@@ -93,8 +93,111 @@ impl Thumbnail {
 
 type Preview = Rc<Thumbnail>;
 
+enum GeneratedSource {
+    File(PathBuf),
+    Encoded(String),
+}
+
+pub struct Generated {
+    source: GeneratedSource,
+    thumb: OnceCell<Option<Preview>>,
+}
+
+#[derive(Default)]
+pub struct Gallery {
+    pub pictures: Vec<(String, Rc<Generated>)>,
+    pub selected: usize,
+}
+
+#[derive(Clone)]
+pub enum Picture {
+    Prompt(Preview),
+    Generated {
+        image: Rc<Generated>,
+        size: (i32, i32),
+        action: usize,
+        primary: bool,
+        selected: bool,
+    },
+}
+
+impl Picture {
+    pub fn size(&self) -> (i32, i32) {
+        match self {
+            Self::Prompt(image) => (image.width, image.height),
+            Self::Generated { size, .. } => *size,
+        }
+    }
+}
+
+impl Generated {
+    pub fn read(item: &Value) -> Option<Rc<Self>> {
+        if strv(item, "status") != "completed" {
+            return None;
+        }
+        let source = item["savedPath"]
+            .as_str()
+            .map(Path::new)
+            .filter(|path| usable_file(path))
+            .map(|path| GeneratedSource::File(path.to_owned()))
+            .or_else(|| {
+                let data = item["result"].as_str()?;
+                (data.len() <= MAX_BYTES.div_ceil(3) * 4 + 64 && !data.is_empty())
+                    .then(|| GeneratedSource::Encoded(data.to_owned()))
+            })?;
+        Some(Rc::new(Self {
+            source,
+            thumb: OnceCell::new(),
+        }))
+    }
+
+    fn decode(&self, width: i32, height: i32) -> Option<Preview> {
+        let render = |image| thumbnail_sized(image, width, height, 0xff28282c);
+        unsafe {
+            match &self.source {
+                GeneratedSource::File(path) if usable_file(path) => with_file(path, render),
+                GeneratedSource::File(_) => None,
+                GeneratedSource::Encoded(data) => {
+                    let bytes = if data.starts_with("data:") {
+                        image_data(data)?
+                    } else {
+                        base64_image(data)?
+                    };
+                    with_data(&bytes, render)
+                }
+            }
+        }
+        .flatten()
+        .map(Rc::new)
+    }
+
+    pub fn preview(self: &Rc<Self>, primary: bool) -> Option<Preview> {
+        if !primary {
+            return self.thumb.get_or_init(|| self.decode(92, 74)).clone();
+        }
+        GENERATED_PREVIEWS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let this = Rc::downgrade(self);
+            if let Some(position) = cache.iter().position(|(key, _)| key.ptr_eq(&this)) {
+                let (key, preview) = cache.remove(position)?;
+                cache.push_front((key, preview.clone()));
+                return preview;
+            }
+            let preview = self.decode(768, 620);
+            cache.push_front((this, preview.clone()));
+            cache.truncate(3);
+            preview
+        })
+    }
+
+    pub fn viewer(&self) -> Option<Preview> {
+        self.decode(1440, 1000)
+    }
+}
+
 thread_local! {
     static PREVIEWS: RefCell<VecDeque<(PathBuf, Option<Preview>)>> = const { RefCell::new(VecDeque::new()) };
+    static GENERATED_PREVIEWS: RefCell<VecDeque<(Weak<Generated>, Option<Preview>)>> = const { RefCell::new(VecDeque::new()) };
     static CHIPS: RefCell<HashMap<H, Preview>> = RefCell::new(HashMap::new());
 }
 
@@ -150,12 +253,22 @@ pub fn preview(item: &Value) -> Option<Preview> {
     }
 }
 
-fn preview_file(path: &Path) -> Option<Preview> {
+fn local_file(path: &Path) -> bool {
     use std::path::Component;
-    if !path.is_absolute()
-        || !matches!(path.components().next(), Some(Component::Prefix(p))
+    path.is_absolute()
+        && matches!(path.components().next(), Some(Component::Prefix(p))
         if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-    {
+}
+
+fn usable_file(path: &Path) -> bool {
+    local_file(path)
+        && path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES as u64)
+}
+
+fn preview_file(path: &Path) -> Option<Preview> {
+    if !local_file(path) {
         return None;
     }
     PREVIEWS.with(|cache| {
@@ -166,13 +279,9 @@ fn preview_file(path: &Path) -> Option<Preview> {
             cache.push_front(entry);
             return result;
         }
-        let result = (|| {
-            let metadata = path.metadata().ok()?;
-            if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
-                return None;
-            }
-            unsafe { with_file(path, thumbnail).flatten().map(Rc::new) }
-        })();
+        let result = usable_file(path)
+            .then(|| unsafe { with_file(path, thumbnail).flatten().map(Rc::new) })
+            .flatten();
         cache.push_front((path.to_path_buf(), result.clone()));
         cache.truncate(48);
         result
@@ -249,9 +358,18 @@ unsafe fn dimensions(image: *mut GpImage) -> Option<(i32, i32)> {
 }
 
 fn thumbnail(image: *mut GpImage) -> Option<Thumbnail> {
+    thumbnail_sized(image, 132, 88, 0xffeeeeee)
+}
+
+fn thumbnail_sized(
+    image: *mut GpImage,
+    max_width: i32,
+    max_height: i32,
+    background: u32,
+) -> Option<Thumbnail> {
     unsafe {
         let (width, height) = dimensions(image)?;
-        let (width, height) = fit(width, height, 132, 88);
+        let (width, height) = fit(width, height, max_width, max_height);
         let mut rgba = vec![0u8; (width * height * 4) as usize];
         let mut bitmap = std::ptr::null_mut();
         if GdipCreateBitmapFromScan0(
@@ -267,7 +385,7 @@ fn thumbnail(image: *mut GpImage) -> Option<Thumbnail> {
         }
         let mut graphics = std::ptr::null_mut();
         let drawn = if GdipGetImageGraphicsContext(bitmap.cast(), &mut graphics) == 0 {
-            GdipGraphicsClear(graphics, 0xffeeeeee);
+            GdipGraphicsClear(graphics, background);
             GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
             let code = GdipDrawImageRectI(graphics, image, 0, 0, width, height);
             GdipDeleteGraphics(graphics);
@@ -306,9 +424,14 @@ fn image_data(url: &str) -> Option<Vec<u8>> {
             | "data:image/jpeg;base64"
             | "data:image/webp;base64"
             | "data:image/gif;base64"
-    ) || data.is_empty()
-        || data.len() > MAX_BYTES.div_ceil(3) * 4
-    {
+    ) {
+        return None;
+    }
+    base64_image(data)
+}
+
+fn base64_image(data: &str) -> Option<Vec<u8>> {
+    if data.is_empty() || data.len() > MAX_BYTES.div_ceil(3) * 4 {
         return None;
     }
     unsafe {

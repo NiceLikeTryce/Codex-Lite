@@ -122,11 +122,13 @@ pub enum Action {
     OpenLink(String),
     OpenPath(std::path::PathBuf),
     OpenQuestion(String),
+    SelectImage(String, usize),
+    ViewImage(String),
 }
 pub struct Rendered {
     pub rtf: String,
     pub actions: Vec<Action>,
-    pub picture_rows: Vec<Vec<std::rc::Rc<images::Thumbnail>>>,
+    pub picture_rows: Vec<Vec<images::Picture>>,
     pub prompts_without_copy: Vec<usize>,
 }
 #[repr(C, packed(4))]
@@ -1650,6 +1652,77 @@ fn reserve_picture(out: &mut String, index: usize) {
     let _ = write!(out, r"{{\v\u{IMAGE_MARKER}?{index}\u{IMAGE_END}?}}\~");
 }
 
+fn generated_gallery(
+    out: &mut String,
+    actions: &mut Vec<Action>,
+    rows: &mut Vec<Vec<images::Picture>>,
+    id: &str,
+    gallery: &images::Gallery,
+    width: i32,
+    dpi: i32,
+) {
+    let Some((_, primary)) = gallery.pictures.get(gallery.selected) else {
+        return;
+    };
+    let available = width.min(550);
+    let (width, height) =
+        gallery.pictures[0]
+            .1
+            .preview(false)
+            .map_or((available, available.min(420)), |preview| {
+                let scale = (f64::from(available) / f64::from(preview.width))
+                    .min(420.0 / f64::from(preview.height));
+                (
+                    (f64::from(preview.width) * scale).round().max(1.0) as i32,
+                    (f64::from(preview.height) * scale).round().max(1.0) as i32,
+                )
+            });
+    let mut append_row = |row: Vec<images::Picture>, height| {
+        let pixels = height + PROMPT_IMAGE_TOP + PROMPT_IMAGE_BOTTOM;
+        let line = pixels * 1440 / dpi;
+        let _ = write!(out, r"\pard\ql\sl-{line}\slmult0\fs2 ");
+        reserve_picture(out, rows.len());
+        out.push_str(r"\par ");
+        rows.push(row);
+    };
+    let action = actions.len();
+    actions.push(Action::ViewImage(id.into()));
+    append_row(
+        vec![images::Picture::Generated {
+            image: primary.clone(),
+            size: (width, height),
+            action,
+            primary: true,
+            selected: false,
+        }],
+        height,
+    );
+    if gallery.pictures.len() <= 1 {
+        return;
+    }
+    let tile = available.min(66);
+    let per_row = ((available + PROMPT_IMAGE_GAP) / (tile + PROMPT_IMAGE_GAP)).max(1) as usize;
+    for (row, pictures) in gallery.pictures.chunks(per_row).enumerate() {
+        let tiles = pictures
+            .iter()
+            .enumerate()
+            .map(|(index, (_, image))| {
+                let index = row * per_row + index;
+                let action = actions.len();
+                actions.push(Action::SelectImage(id.into(), index));
+                images::Picture::Generated {
+                    image: image.clone(),
+                    size: (tile, 58),
+                    action,
+                    primary: false,
+                    selected: gallery.selected == index,
+                }
+            })
+            .collect();
+        append_row(tiles, 58);
+    }
+}
+
 pub unsafe fn image_anchors(edit: H, count: usize) -> Vec<(usize, isize)> {
     use windows::{
         core::PCWSTR,
@@ -1751,6 +1824,18 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
         }
         previous_has_copy = false;
         previous_reply_copy = false;
+        if let Some(gallery) = history.galleries.get(id) {
+            generated_gallery(
+                &mut out,
+                &mut actions,
+                &mut rendered_picture_rows,
+                id,
+                gallery,
+                width,
+                dpi,
+            );
+            continue;
+        }
         if speaker == "You" {
             let body = body.trim_end_matches(['\r', '\n', '\t', ' ']);
             let pictures = history
@@ -1842,7 +1927,8 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
                     let line_height = twips(height + PROMPT_IMAGE_TOP + PROMPT_IMAGE_BOTTOM);
                     let _ = write!(out, r"\sl-{line_height}\slmult0 ");
                     reserve_picture(&mut out, rendered_picture_rows.len());
-                    rendered_picture_rows.push(row);
+                    rendered_picture_rows
+                        .push(row.into_iter().map(images::Picture::Prompt).collect());
                 } else {
                     rich_text(&mut out, "Image attachment");
                 }

@@ -3,7 +3,6 @@
 use super::*;
 use std::{
     cell::Cell,
-    rc::Rc,
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -34,6 +33,7 @@ pub struct ScrollMotion {
 
 thread_local! {
     static PROMPT_IMAGES: RefCell<Option<PromptImages>> = const { RefCell::new(None) };
+    static PICTURE_PRESSED: Cell<Option<(H, usize)>> = const { Cell::new(None) };
     static MOTION: Cell<Option<ScrollMotion>> = const { Cell::new(None) };
     static INLINE_HOVER: Cell<Option<(H, document::InlineTarget)>> = const { Cell::new(None) };
     static APPLYING_FRAME: Cell<bool> = const { Cell::new(false) };
@@ -299,13 +299,13 @@ struct PromptRows {
 
 struct PromptImages {
     edit: H,
-    anchors: Vec<(isize, Vec<Rc<images::Thumbnail>>)>,
+    anchors: Vec<(isize, Vec<images::Picture>)>,
     without_copy: Vec<usize>,
 }
 
 pub unsafe fn set_prompt_images(
     edit: H,
-    picture_rows: Vec<Vec<Rc<images::Thumbnail>>>,
+    picture_rows: Vec<Vec<images::Picture>>,
     without_copy: Vec<usize>,
 ) {
     let next = (!picture_rows.is_empty() || !without_copy.is_empty()).then(|| PromptImages {
@@ -317,16 +317,26 @@ pub unsafe fn set_prompt_images(
         without_copy,
     });
     PROMPT_IMAGES.with(|active| *active.borrow_mut() = next);
+    sync(edit);
 }
 
-unsafe fn draw_prompt_images(edit: H, dc: HDC, client: RECT) {
+fn has_transcript_images(edit: H) -> bool {
+    PROMPT_IMAGES.with(|active| {
+        active
+            .borrow()
+            .as_ref()
+            .is_some_and(|images| images.edit == edit && !images.anchors.is_empty())
+    })
+}
+
+unsafe fn transcript_pictures<T>(
+    edit: H,
+    client: RECT,
+    mut visit: impl FnMut(&images::Picture, RECT) -> Option<T>,
+) -> Option<T> {
     PROMPT_IMAGES.with(|active| {
         let active = active.borrow();
-        let Some(active) = active.as_ref().filter(|images| images.edit == edit) else {
-            return;
-        };
-        let saved = SaveDC(dc);
-        IntersectClipRect(dc, client.left, client.top, client.right, client.bottom);
+        let active = active.as_ref().filter(|images| images.edit == edit)?;
         for (character, row) in &active.anchors {
             let mut point: POINT = zeroed();
             SendMessageW(
@@ -338,22 +348,81 @@ unsafe fn draw_prompt_images(edit: H, dc: HDC, client: RECT) {
             let top = point.y + document::PROMPT_IMAGE_TOP;
             let mut left = point.x;
             for image in row {
-                if top + image.height > client.top && top < client.bottom {
-                    image.draw(
-                        dc,
-                        RECT {
-                            left,
-                            top,
-                            right: left + image.width,
-                            bottom: top + image.height,
-                        },
-                    );
+                let (width, height) = image.size();
+                if top + height > client.top && top < client.bottom {
+                    let bounds = RECT {
+                        left,
+                        top,
+                        right: left + width,
+                        bottom: top + height,
+                    };
+                    if let Some(result) = visit(image, bounds) {
+                        return Some(result);
+                    }
                 }
-                left += image.width + document::PROMPT_IMAGE_GAP;
+                left += width + document::PROMPT_IMAGE_GAP;
             }
         }
-        RestoreDC(dc, saved);
+        None
+    })
+}
+
+unsafe fn draw_transcript_images(edit: H, dc: HDC, client: RECT) {
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, client.left, client.top, client.right, client.bottom);
+    transcript_pictures::<()>(edit, client, |image, bounds| {
+        match image {
+            images::Picture::Prompt(image) => image.draw(dc, bounds),
+            images::Picture::Generated {
+                image,
+                primary,
+                selected,
+                ..
+            } => {
+                let saved = SaveDC(dc);
+                let corner = if *primary { 22 } else { 13 };
+                let clip = CreateRoundRectRgn(
+                    bounds.left,
+                    bounds.top,
+                    bounds.right + 1,
+                    bounds.bottom + 1,
+                    corner,
+                    corner,
+                );
+                if clip != 0 {
+                    ExtSelectClipRgn(dc, clip, RGN_AND);
+                }
+                let background = 0x002c2828;
+                SetDCBrushColor(dc, background);
+                FillRect(dc, &bounds, GetStockObject(DC_BRUSH));
+                if let Some(preview) = image.preview(*primary) {
+                    preview.draw(dc, bounds);
+                }
+                if *selected && clip != 0 {
+                    SetDCBrushColor(dc, 0x00ffb073);
+                    FrameRgn(dc, clip, GetStockObject(DC_BRUSH), 2, 2);
+                }
+                if clip != 0 {
+                    DeleteObject(clip);
+                }
+                RestoreDC(dc, saved);
+            }
+        }
+        None
     });
+    RestoreDC(dc, saved);
+}
+
+pub(super) unsafe fn picture_action_at(edit: H, point: POINT) -> Option<usize> {
+    let mut client = zeroed();
+    SendMessageW(edit, EM_GETRECT, 0, &mut client as *mut RECT as isize);
+    if !inside(client, point) {
+        return None;
+    }
+    transcript_pictures(edit, client, |image, rect| match image {
+        images::Picture::Generated { action, .. } if inside(rect, point) => Some(*action),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -863,7 +932,10 @@ pub unsafe fn sync(edit: H) {
         return;
     }
     if GetWindowLongPtrW(edit, GWL_STYLE) & WS_VISIBLE as isize == 0
-        || !(theme::has_background() || rounds_prompts(edit) || has_reply_buttons(edit))
+        || !(theme::has_background()
+            || rounds_prompts(edit)
+            || has_reply_buttons(edit)
+            || has_transcript_images(edit))
     {
         if GetWindowLongPtrW(overlay, GWL_STYLE) & WS_VISIBLE as isize != 0 {
             ShowWindow(overlay, SW_HIDE);
@@ -923,7 +995,7 @@ unsafe fn composite(edit: H, target: H, dc: HDC) {
     let wallpaper = theme::has_background();
     if !rounded && !wallpaper {
         SendMessageW(edit, PRINT_TEXT, dc as usize, 0);
-        paint_transcript_overlays(edit, dc, r, false);
+        paint_transcript_overlays(edit, dc, r);
         return;
     }
     let foreground_dc = CreateCompatibleDC(dc);
@@ -992,17 +1064,17 @@ unsafe fn composite(edit: H, target: H, dc: HDC) {
                 h,
                 theme::color(appearance::CANVAS),
             );
-            paint_transcript_overlays(edit, background_dc, r, rounded);
+            paint_transcript_overlays(edit, background_dc, r);
             BitBlt(dc, 0, 0, w, h, background_dc, 0, 0, SRCCOPY);
             SelectObject(background_dc, previous_background);
         } else {
-            paint_transcript_overlays(edit, foreground_dc, r, rounded);
+            paint_transcript_overlays(edit, foreground_dc, r);
             BitBlt(dc, 0, 0, w, h, foreground_dc, 0, 0, SRCCOPY);
         }
         SelectObject(foreground_dc, previous);
     } else {
         SendMessageW(edit, PRINT_TEXT, dc as usize, 0);
-        paint_transcript_overlays(edit, dc, r, rounded);
+        paint_transcript_overlays(edit, dc, r);
     }
     for bitmap in [foreground, background] {
         if bitmap != 0 {
@@ -1016,11 +1088,9 @@ unsafe fn composite(edit: H, target: H, dc: HDC) {
     }
 }
 
-unsafe fn paint_transcript_overlays(edit: H, dc: HDC, r: RECT, rounded: bool) {
+unsafe fn paint_transcript_overlays(edit: H, dc: HDC, r: RECT) {
     paint_code_buttons(edit, dc, r);
-    if rounded {
-        draw_prompt_images(edit, dc, r);
-    }
+    draw_transcript_images(edit, dc, r);
     if let Some((_, x, y)) = PROMPT_HOVER.get().filter(|(window, ..)| *window == edit) {
         let point = POINT { x, y };
         if let Some(button) = copy_button(edit, point) {
@@ -1105,6 +1175,13 @@ unsafe extern "system" fn edit_proc(
         PROMPT_ROWS.with(|rows| rows.borrow_mut().take());
     }
     if m == WM_NCDESTROY {
+        PICTURE_PRESSED.set(None);
+        PROMPT_IMAGES.with(|active| {
+            let mut active = active.borrow_mut();
+            if active.as_ref().is_some_and(|pictures| pictures.edit == h) {
+                active.take();
+            }
+        });
         stop_motion(h);
         stop_autoscroll(h);
         PROMPT_HOVER.set(None);
@@ -1137,6 +1214,14 @@ unsafe extern "system" fn edit_proc(
             ReleaseCapture();
         }
     }
+    if matches!(m, WM_CAPTURECHANGED | WM_CANCELMODE)
+        && PICTURE_PRESSED.get().is_some_and(|(edit, _)| edit == h)
+    {
+        PICTURE_PRESSED.set(None);
+        if m == WM_CANCELMODE && GetCapture() == h {
+            ReleaseCapture();
+        }
+    }
     if m == WM_LBUTTONUP && MARGIN_PRESSED.get() == h {
         MARGIN_PRESSED.set(0);
         if GetCapture() == h {
@@ -1152,6 +1237,22 @@ unsafe extern "system" fn edit_proc(
             x: l as i16 as i32,
             y: (l >> 16) as i16 as i32,
         };
+        if m == WM_LBUTTONDOWN {
+            if let Some(action) = picture_action_at(h, point) {
+                SetCapture(h);
+                PICTURE_PRESSED.set(Some((h, action)));
+                return 0;
+            }
+        } else if let Some((_, action)) = PICTURE_PRESSED.get().filter(|(edit, _)| *edit == h) {
+            PICTURE_PRESSED.set(None);
+            if GetCapture() == h {
+                ReleaseCapture();
+            }
+            if picture_action_at(h, point) == Some(action) {
+                SendMessageW(GetParent(h), INLINE_ACTION_AT, action, h);
+            }
+            return 0;
+        }
         let hit = message_copy_target(h, point)
             .filter(|(button, _)| inside(*button, point))
             .map(|(_, index)| index);
@@ -1233,7 +1334,8 @@ unsafe extern "system" fn edit_proc(
             text_cursor_at(
                 h,
                 point,
-                document::inline_action_at(h, Some(point)).is_some(),
+                document::inline_action_at(h, Some(point)).is_some()
+                    || picture_action_at(h, point).is_some(),
             )
         } else {
             IDC_IBEAM
@@ -1268,12 +1370,18 @@ unsafe extern "system" fn edit_proc(
         && (theme::has_background()
             || rounds_prompts(h)
             || has_code_buttons(h)
-            || has_reply_buttons(h))
+            || has_reply_buttons(h)
+            || has_transcript_images(h))
     {
         composite(h, h, w as HDC);
         return 0;
     }
-    if m == WM_PAINT && (rounds_prompts(h) || has_code_buttons(h) || has_reply_buttons(h)) {
+    if m == WM_PAINT
+        && (rounds_prompts(h)
+            || has_code_buttons(h)
+            || has_reply_buttons(h)
+            || has_transcript_images(h))
+    {
         // Keep exposed pixels consistent when a Settings pane or a resize
         // briefly uncovers the Rich Edit behind the transcript overlay.
         let mut paint: PAINTSTRUCT = zeroed();
