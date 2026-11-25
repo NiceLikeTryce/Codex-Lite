@@ -1024,19 +1024,24 @@ unsafe extern "system" fn edit_hint_proc(
     result
 }
 
-fn search_background() -> u32 {
+fn search_background(chat_search: bool) -> u32 {
     let background = theme::color(NAV);
     [0, 8, 16].into_iter().fold(0, |adjusted, shift| {
         let channel = (background >> shift) & 255;
-        let increment = if channel > 230 { 3 } else { 11 };
-        adjusted | ((channel + increment).min(255) << shift)
+        let value = if chat_search {
+            channel.saturating_sub(6)
+        } else {
+            let increment = if channel > 230 { 3 } else { 11 };
+            (channel + increment).min(255)
+        };
+        adjusted | (value << shift)
     })
 }
 
 pub unsafe fn control_color(dc: HDC, h: H) -> isize {
     let id = GetDlgCtrlID(h) as usize;
     if id == SIDEBAR_SEARCH || id as i32 == options::SEARCH {
-        let bg = search_background();
+        let bg = search_background(id == SIDEBAR_SEARCH);
         SetTextColor(dc, theme::color(NAV_INK));
         SetBkColor(dc, bg);
         SetDCBrushColor(dc, bg);
