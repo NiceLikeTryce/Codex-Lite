@@ -137,16 +137,39 @@ impl Model {
         if key.is_empty() || v["hidden"] == true {
             return None;
         }
+        const HIGHEST_FIRST: [&str; 8] = [
+            "ultra", "max", "xhigh", "high", "medium", "low", "minimal", "none",
+        ];
+        let mut efforts: Vec<_> = entries(&v["supportedReasoningEfforts"])
+            .filter_map(|e| e["reasoningEffort"].as_str().map(String::from))
+            .collect();
+        efforts.sort_by_key(|effort| {
+            HIGHEST_FIRST
+                .iter()
+                .position(|known| *known == effort.as_str())
+                .unwrap_or(HIGHEST_FIRST.len())
+        });
         Some(Self {
             key: key.into(),
             name: v["displayName"].as_str().unwrap_or(key).into(),
-            efforts: entries(&v["supportedReasoningEfforts"])
-                .filter_map(|e| e["reasoningEffort"].as_str().map(String::from))
-                .collect(),
+            efforts,
             default_effort: strv(v, "defaultReasoningEffort").into(),
             default_model: v["isDefault"] == true,
         })
     }
+}
+
+#[test]
+fn picker_ranks_only_supported_efforts_highest_first() {
+    let supported = ["low", "xhigh", "minimal", "future", "ultra", "high", "none", "max"];
+    let model = Model::parse(&json!({
+        "model": "fixture",
+        "supportedReasoningEfforts": supported.map(|effort| json!({"reasoningEffort": effort})),
+        "defaultReasoningEffort": "high"
+    }))
+    .unwrap();
+    assert_eq!(model.efforts, ["ultra", "max", "xhigh", "high", "low", "minimal", "none", "future"]);
+    assert_eq!(model.default_effort, "high");
 }
 
 fn strength_order(id: &str) -> (u8, std::cmp::Reverse<[u32; 3]>) {
