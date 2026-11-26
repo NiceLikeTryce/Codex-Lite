@@ -369,6 +369,8 @@ pub enum MenuIcon {
     Glyph(&'static str),
     Open,
     App,
+    Chat,
+    Link,
     Folder,
     Copy,
     Document,
@@ -404,6 +406,26 @@ unsafe fn draw_menu_icon(dc: HDC, mut rect: RECT, dpi: i32, icon: MenuIcon, flag
                 MenuIcon::App => {
                     line(&[(2., 3.), (14., 3.), (14., 13.), (2., 13.), (2., 3.)]);
                     line(&[(2., 6.), (14., 6.)]);
+                }
+                MenuIcon::Chat => {
+                    line(&[
+                        (3., 2.5), (13., 2.5), (14.5, 4.), (14.5, 10.), (13., 11.5),
+                        (7., 11.5), (4., 14.), (4., 11.5), (3., 11.5), (1.5, 10.),
+                        (1.5, 4.), (3., 2.5),
+                    ]);
+                    line(&[(5., 6.), (11., 6.)]);
+                    line(&[(5., 8.5), (9., 8.5)]);
+                }
+                MenuIcon::Link => {
+                    line(&[
+                        (7., 5.5), (10., 2.5), (12., 2.), (14., 3.), (14.5, 5.),
+                        (14., 6.5), (11., 9.5),
+                    ]);
+                    line(&[
+                        (9., 10.5), (6., 13.5), (4., 14.), (2., 13.), (1.5, 11.),
+                        (2., 9.5), (5., 6.5),
+                    ]);
+                    line(&[(5.5, 10.5), (10.5, 5.5)]);
                 }
                 MenuIcon::Folder => {
                     line(&[
@@ -1026,9 +1048,10 @@ unsafe extern "system" fn edit_hint_proc(
 
 fn search_background(chat_search: bool) -> u32 {
     let background = theme::color(NAV);
+    let darken = chat_search && theme::is_light();
     [0, 8, 16].into_iter().fold(0, |adjusted, shift| {
         let channel = (background >> shift) & 255;
-        let value = if chat_search {
+        let value = if darken {
             channel.saturating_sub(6)
         } else {
             let increment = if channel > 230 { 3 } else { 11 };

@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod appearance;
 mod archive;
+mod browser;
 mod chatmenu;
 mod document;
 mod completion;
@@ -177,6 +178,24 @@ fn set(h: H, s: &str) {
 }
 fn strv<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
+}
+fn server_error_label(message: &str, fallback: &'static str) -> &'static str {
+    let message = message.to_ascii_lowercase();
+    if message.contains("is closing") && message.contains("thread/resume") {
+        "Chat closing"
+    } else if message.contains("already has an active writer") {
+        "Chat busy"
+    } else if message.contains("rate limit") || message.contains("usage limit") {
+        "Rate limited"
+    } else if message.contains("context window") || message.contains("context length") {
+        "Context limit"
+    } else if message.contains("overloaded") || message.contains("at capacity") {
+        "Service overloaded"
+    } else if message.contains("unauthorized") || message.contains("not authenticated") {
+        "Sign-in required"
+    } else {
+        fallback
+    }
 }
 fn entries(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
@@ -1242,6 +1261,7 @@ impl App {
         let w = r.right;
         let h = r.bottom;
         if let Some((pane, ..)) = &self.settings {
+            browser::show(false);
             options::layout(self.w, *pane);
             return;
         }
@@ -1351,16 +1371,17 @@ impl App {
         } else {
             editor_top - COMPOSER_GAP - chip_space
         };
+        let transcript_width = browser::layout(side, top, w - side, transcript_bottom - top);
         mv(
             self.output,
             side,
             top,
-            (w - side).max(1),
+            transcript_width,
             (transcript_bottom - top).max(1),
         );
         mv(
             self.btn(JUMP_LATEST),
-            x + (width - 142) / 2,
+            side + (transcript_width - 142) / 2,
             transcript_bottom - 37,
             142,
             30,
@@ -1440,7 +1461,11 @@ impl App {
             }
         }
         self.question_panel.place(x, width, h - 40, question_height);
-        appearance::reading_column(self.output, x + 1 - side, width - 2);
+        if transcript_width < w - side {
+            appearance::reading_column(self.output, 0, transcript_width);
+        } else {
+            appearance::reading_column(self.output, x + 1 - side, width - 2);
+        }
         appearance::reading_column(self.input, 0, width - 2);
         anchor.restore(self.output);
         surface::sync(self.output);
@@ -1549,6 +1574,9 @@ impl App {
         if IsWindowVisible(self.list) != 0 && under_pointer(self.list) {
             return (source != self.list).then_some(self.list);
         }
+        if browser::visible_host().is_some_and(under_pointer) {
+            return None;
+        }
         let mut client_point = point;
         let mut client: RECT = zeroed();
         ScreenToClient(self.w, &mut client_point);
@@ -1579,7 +1607,8 @@ impl App {
         GetWindowRect(self.output, &mut transcript);
         MapWindowPoints(0, self.w, (&mut transcript as *mut RECT).cast(), 2);
         ScreenToClient(self.w, &mut point);
-        if point.x < appearance::chat_sidebar_width(self.w, client.right)
+        if (point.x >= transcript.right && point.y < transcript.bottom)
+            || point.x < appearance::chat_sidebar_width(self.w, client.right)
             || point.x >= client.right
             || point.y < transcript.top
             || point.y >= client.bottom
@@ -2197,6 +2226,7 @@ impl App {
         }
         self.cancel_writer_retry();
         self.show_steer_feedback("");
+        unsafe { browser::close(); self.layout(); }
         self.initial_list = false;
         self.history_epoch = self.history_epoch.wrapping_add(1);
         if self.busy && !self.selected.is_empty() {
@@ -2353,7 +2383,7 @@ impl App {
             self.info("Ready");
         }
     }
-    fn wait_for_writer(&mut self) {
+    fn wait_for_writer(&mut self, status: &'static str) {
         self.resumed = false;
         let prompt = self.turn_params();
         let attempts = self
@@ -2363,7 +2393,7 @@ impl App {
             .map_or(0, |retry| retry.attempts);
         if self.selected.is_empty() || attempts >= 5 {
             self.cancel_writer_retry();
-            self.info("Another Codex window still owns this chat. Your draft is here. Retry or fork the chat.");
+            self.info(status);
             return;
         }
         self.writer_retry = Some(WriterRetry {
@@ -2371,11 +2401,9 @@ impl App {
             prompt,
             attempts,
         });
-        self.info(
-            "Waiting for another Codex window to release this chat. Your draft will retry here.",
-        );
-        unsafe {
-            SetTimer(self.w, WRITER_RETRY_TIMER, WRITER_RETRY_DELAY_MS, None);
+        self.info(status);
+        if unsafe { SetTimer(self.w, WRITER_RETRY_TIMER, WRITER_RETRY_DELAY_MS, None) } == 0 {
+            self.cancel_writer_retry();
         }
     }
 
@@ -2395,7 +2423,7 @@ impl App {
         };
         if retry.chat != self.selected || retry.prompt != self.turn_params() {
             self.cancel_writer_retry();
-            self.info("Automatic retry canceled because the draft changed.");
+            self.info("Retry canceled");
             return;
         }
         if !self.online || self.busy || self.loading {
@@ -2501,7 +2529,7 @@ impl App {
                 self.info("Workspace folder is unavailable. Click the path to choose another.");
                 return;
             }
-            let mut params = json!({"cwd":cwd});
+            let mut params = json!({"cwd":cwd,"dynamicTools":[browser::tool_spec()]});
             if let Some(model) = self.effective_model() {
                 params["model"] = json!(model.key);
             }
@@ -2804,6 +2832,10 @@ impl App {
     }
     fn action(&mut self, id: usize, notify: u32) {
         match id {
+            browser::FIRST..=browser::LAST if notify == 0 => unsafe {
+                browser::command(id);
+                if id == browser::LAST { self.resize(); }
+            },
             SIDEBAR_TOGGLE => unsafe { self.toggle_sidebar() },
             question_panel::REOPEN => self.reopen_questions(),
             JUMP_LATEST => unsafe {
@@ -2972,7 +3004,10 @@ impl App {
                 self.finish_scheduled_run("Request failed");
                 return;
             }
-            if matches!(p, Pending::SidebarSearch(_) | Pending::SidebarProjects) {
+            if matches!(
+                p,
+                Pending::SidebarSearch(_) | Pending::SidebarProjects | Pending::Release
+            ) {
                 return;
             }
             if matches!(p, Pending::Apps) {
@@ -3004,16 +3039,26 @@ impl App {
             {
                 self.busy = false;
             }
-            let error = strv(&m["error"], "message");
-            if error.contains("already has an active writer")
-                && matches!(p, Pending::Resume | Pending::Send)
+            let fallback = match p {
+                Pending::Read(..)
+                | Pending::Turns(..)
+                | Pending::Start
+                | Pending::Resume
+                | Pending::QuestionResume(..) => "Chat unavailable",
+                Pending::Send | Pending::QuestionSend(..) | Pending::QuestionSteer(..) => "Send failed",
+                Pending::Stop(_) => "Stop failed",
+                _ => "Request failed",
+            };
+            let status = server_error_label(strv(&m["error"], "message"), fallback);
+            if (status == "Chat closing" && matches!(p, Pending::Resume))
+                || (status == "Chat busy" && matches!(p, Pending::Resume | Pending::Send))
             {
-                self.wait_for_writer();
+                self.wait_for_writer(status);
             } else {
                 if matches!(p, Pending::Resume | Pending::Send) {
                     self.cancel_writer_retry();
                 }
-                self.info(error);
+                self.info(status);
             }
             self.rebuild_list();
             return;
@@ -3298,9 +3343,7 @@ impl App {
                         self.finish_scheduled_run("Chat already busy");
                         return;
                     }
-                    self.info(
-                        "This chat already has a turn in progress. Your draft is still here.",
-                    );
+                    self.info("Chat busy");
                     return;
                 }
                 if matches!(p, Pending::Start) && !t["turns"].is_null() {
@@ -3379,6 +3422,14 @@ impl App {
         }
         let method = strv(&m, "method");
         let p = &m["params"];
+        if method == "item/tool/call" && strv(p, "tool") == browser::TOOL && !m["id"].is_null() {
+            if let Some(sender) = self.server.responder() {
+                let permitted = !self.extra.scheduled_window && !self.selected.is_empty()
+                    && strv(p, "threadId") == self.selected && self.settings.is_none();
+                unsafe { browser::tool_call(sender, m["id"].clone(), &p["arguments"], permitted); }
+            }
+            return;
+        }
         if method == "serverRequest/resolved" {
             self.question_panel.resolve_live(&p["requestId"]);
             return;
@@ -3562,15 +3613,16 @@ impl App {
                 self.update_completion_badge(thread, completed);
                 let why = strv(&t["error"], "message");
                 if self.queued_count() != 0 {
-                    self.info("Follow-ups are paused. Open the composer’s + menu to manage them.");
+                    self.info("Follow-ups paused");
                 } else {
                     self.info(if why.is_empty() {
                         match strv(t, "status") {
                             "interrupted" => "Interrupted",
+                            "failed" => "Turn failed",
                             status => status,
                         }
                     } else {
-                        why
+                        server_error_label(why, "Turn failed")
                     });
                 }
                 self.refresh(false);
@@ -3582,7 +3634,7 @@ impl App {
                     });
                 }
             }
-            "error" => self.info(strv(&p["error"], "message")),
+            "error" => self.info(server_error_label(strv(&p["error"], "message"), "Turn failed")),
             _ => {}
         }
     }
@@ -3640,8 +3692,9 @@ impl App {
             changed = true;
             match e {
                 Ok(m) => self.event(m),
-                Err(s) => {
+                Err(_) => {
                     self.online = false;
+                    self.cancel_writer_retry();
                     self.question_panel.clear_live(None);
                     self.reset_remote();
                     self.recent_chats.clear();
@@ -3651,7 +3704,7 @@ impl App {
                     if self.extra.scheduled_window {
                         self.finish_scheduled_run("App server disconnected");
                     } else {
-                        self.info(&s);
+                        self.info("Server disconnected");
                     }
                 }
             }
@@ -4164,6 +4217,7 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                         draft.startup = theme::launch_mode();
                         let pane = options::show(w, &app.account, &app.catalog, &mut draft);
                         if pane != 0 {
+                            browser::show(false);
                             let previous_workspace = draft.workflow.workspace.clone();
                             app.settings =
                                 Some((pane, draft, Choice::new_chat(), previous_workspace));
@@ -4374,7 +4428,7 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
         WM_DRAWITEM => {
             if chatmenu::draw(b) {
                 1
-            } else if (*(b as *const DRAWITEMSTRUCT)).CtlID as usize == question_panel::REOPEN {
+            } else if matches!((*(b as *const DRAWITEMSTRUCT)).CtlID as usize, question_panel::REOPEN | browser::FIRST..=browser::LAST) {
                 appearance::settings_button(
                     &*(b as *const DRAWITEMSTRUCT),
                     None,
@@ -4495,6 +4549,7 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
             0
         }
         WM_DESTROY => {
+            browser::close();
             SetThreadExecutionState(ES_CONTINUOUS);
             notifications::clear(w);
             notifications::clear_tray(w);
@@ -4506,6 +4561,10 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
 }
 fn main() {
     unsafe {
+        // Match the installed shortcut's taskbar identity across launches and updates.
+        windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+            windows_sys::w!("NiceLikeTryce.CodexLite"),
+        );
         if let Err(error) = paths::initialize() {
             form::message(
                 0,
@@ -5029,6 +5088,42 @@ mod tests {
             );
             assert!(matches!(app.pending.get(&app.seq), Some(Pending::Send)));
             assert_eq!(app.history.messages[0].2, "Keep the loaded reply.");
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn closing_chat_reports_short_status_and_retries_the_draft() {
+        unsafe {
+            let window = make_resume_test_window();
+            let mut app = App::new(window, Server::launch(0).unwrap());
+            app.online = true;
+            app.selected = "closing-chat-test".into();
+            let draft = "Keep this message.";
+            set(app.input, draft);
+            app.send();
+            app.response(app.seq, &json!({"error":{"message":
+                "thread closing-chat-test is closing; retry thread/resume after the thread closes"
+            }}));
+            assert_eq!(text(app.status), "Chat closing");
+            assert_eq!(text(app.input), draft);
+            assert!(app.writer_retry.is_some());
+            assert!(!app.busy);
+
+            app.retry_writer();
+            assert!(matches!(app.pending.get(&app.seq), Some(Pending::Resume)));
+            app.response(app.seq, &json!({"result":{"thread":{
+                "id":"closing-chat-test","status":{"type":"idle"}
+            }}}));
+            assert!(matches!(app.pending.get(&app.seq), Some(Pending::Send)));
+            app.response(app.seq, &json!({"result":{"turn":{"id":"test-turn"}}}));
+            assert!(app.writer_retry.is_none());
+            assert!(text(app.input).is_empty());
+
+            app.event(json!({"method":"error","params":{
+                "threadId":"closing-chat-test","error":{"message":"Server diagnostic with internal details."}
+            }}));
+            assert_eq!(text(app.status), "Turn failed");
             DestroyWindow(window);
         }
     }
@@ -5641,7 +5736,7 @@ mod tests {
                 &json!({"error":{"message":"thread chat-a already has an active writer"}}),
             );
             assert_eq!(text(app.input), "Keep this draft");
-            assert!(text(app.status).contains("another Codex window"));
+            assert_eq!(text(app.status), "Chat busy");
             assert!(app.writer_retry.is_some());
             set(app.input, "Edited draft");
             app.action(INPUT_ID, EN_CHANGE);

@@ -6,6 +6,12 @@ In testing while idle, **Codex Lite’s interface used about 20 MB of RAM**, and
 
 Includes model and reasoning controls, scheduled tasks, usage, and remote access. Customize themes, fonts, shortcuts, and window behavior.
 
+## Browser
+
+Open **+ → Browser** for a web preview beside the chat. Enter a website or local development URL and press Enter. Use **Quote** to add selected page text to your draft.
+
+In chats created with this version, **Share tab** lets Codex inspect, screenshot, click, fill, scroll, and navigate within the current site. **Stop sharing** revokes access. Closing the panel releases its WebView2 controller, and switching chats closes the panel.
+
 ## Screenshots
 
 | Pinned and Other expanded | Pinned and Other collapsed |

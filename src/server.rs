@@ -114,6 +114,9 @@ impl Server {
             let _ = input.send(v);
         }
     }
+    pub fn responder(&self) -> Option<Sender<Value>> {
+        self.input.clone()
+    }
 
     pub fn release_remote_for_exit(&self) {
         const ID: &str = "codex-lite-release-remote-before-exit";

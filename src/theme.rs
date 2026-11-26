@@ -11,8 +11,8 @@ use windows_sys::Win32::{
 };
 
 pub const PRESETS: [&str; 7] = [
-    "Codex DarkMode",
-    "Codex LightMode",
+    "Dark Mode",
+    "Light Mode",
     "Blackout",
     "Deep Blue",
     "Sea Glass",
@@ -29,6 +29,15 @@ const DEEP_BLUE_PRESET: usize = 3;
 const SEA_GLASS_PRESET: usize = 4;
 pub const CUSTOM_PRESET: usize = 5;
 const SYSTEM_PRESET: usize = 6;
+
+fn preset_index(name: &str) -> Option<usize> {
+    match name {
+        "Codex Dark" | "Codex DarkMode" => Some(DARK_PLUS_PRESET),
+        "Codex Light" | "Codex LightMode" => Some(LIGHT_PRESET),
+        "Midnight" => Some(BLACKOUT_PRESET),
+        _ => PRESETS.iter().position(|preset| *preset == name),
+    }
+}
 
 fn windows_preset() -> usize {
     let mut light = 1u32;
@@ -503,13 +512,7 @@ impl Settings {
             s.general = GeneralSettings::read(&v["general"]);
             s.workflow = WorkflowSettings::read(&v["workflow"]);
             s.client = ClientSettings::read(&v["client"]);
-            let preset = match strv(&v, "preset") {
-                "Midnight" => "Blackout",
-                "Codex Dark" => PRESETS[DARK_PLUS_PRESET],
-                "Codex Light" => PRESETS[LIGHT_PRESET],
-                name => name,
-            };
-            s.preset = PRESETS.iter().position(|name| *name == preset).unwrap_or(
+            s.preset = preset_index(strv(&v, "preset")).unwrap_or(
                 if v["colors"].is_array() {
                     DEEP_BLUE_PRESET
                 } else {
@@ -590,10 +593,7 @@ impl Settings {
         } else {
             Some(number("scrollbarColor", 0, 0xffffff)?)
         };
-        let preset = PRESETS
-            .iter()
-            .position(|name| theme["preset"] == *name)
-            .ok_or_else(invalid)?;
+        let preset = preset_index(strv(theme, "preset")).ok_or_else(invalid)?;
         if fixed_palette(preset).is_some_and(|palette| palette != colors) {
             return Err(invalid());
         }
@@ -1090,6 +1090,19 @@ mod tests {
             .import_theme(&json!({"format":"codex-lite-theme","version":1}))
             .is_err());
         assert_eq!(destination.export_theme(), exported);
+
+        for (preset, name, legacy) in [
+            (DARK_PLUS_PRESET, "Dark Mode", "Codex DarkMode"),
+            (LIGHT_PRESET, "Light Mode", "Codex LightMode"),
+        ] {
+            source.apply_preset(preset);
+            let mut exported = source.export_theme();
+            assert_eq!(exported["preset"], name);
+            exported["preset"] = json!(legacy);
+            destination.import_theme(&exported).unwrap();
+            assert_eq!(destination.preset, preset);
+            assert_eq!(destination.export_theme()["preset"], name);
+        }
     }
 
     #[test]

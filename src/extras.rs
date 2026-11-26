@@ -1,4 +1,5 @@
 use super::*;
+use crate::appearance::MenuIcon;
 use crate::form::{self, Field};
 use std::{os::windows::process::CommandExt, path::PathBuf};
 #[derive(Default, Clone)]
@@ -112,28 +113,24 @@ impl App {
     }
     pub unsafe fn plus_menu(&mut self) {
         let rows = [
-            "Files…",
-            "Folder…",
-            "Codex chats…",
-            "ChatGPT conversation link…",
-            "Pages…",
-            "Sites…",
-            "Apps…",
-            "Plugins…",
-            "Skills…",
-            "Sketch…",
-            "Goal…",
+            "Files",
+            "Folder",
+            "Codex chats",
+            "ChatGPT conversation link",
+            "Pages",
+            "Sites",
+            "Apps",
+            "Plugins",
+            "Skills",
+            "Sketch",
+            "Goal",
             "Plan mode",
-            "App access level…",
-            "Workspace folder…",
-            "Manage attachments…",
-            "Attach a window…",
+            "App access level",
+            "Workspace folder",
+            "Manage attachments",
+            "Attach a window",
+            "Browser",
         ];
-        let items = rows
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (i + 1, n.to_string(), i == 11 && self.extra.draft.plan))
-            .collect::<Vec<_>>();
         let cmd =
             chatmenu::themed_popup(self.w, self.btn(PLUS), self.font, TPM_BOTTOMALIGN, |menu| {
                 let queued = self.queued_count();
@@ -149,7 +146,7 @@ impl App {
                     chatmenu::add_row(
                         menu,
                         31,
-                        &format!("Queued follow-ups ({queued})…"),
+                        &format!("Queued follow-ups ({queued})"),
                         "≡",
                         false,
                         0,
@@ -161,26 +158,30 @@ impl App {
                 if queued != 0 || self.can_follow_up() {
                     chatmenu::add_row(menu, 2230, "", "", true, 0);
                 }
-                for (id, label, checked) in &items {
+                for (index, label) in rows.into_iter().enumerate() {
+                    let id = index + 1;
                     if matches!(id, 5 | 11 | 15) {
-                        chatmenu::add_row(menu, 2200 + *id, "", "", true, 0);
+                        chatmenu::add_row(menu, 2200 + id, "", "", true, 0);
                     }
-                    let glyph = if *checked {
-                        "✓"
-                    } else {
-                        match id {
-                            1 | 2 | 14 => "▱",
-                            3 | 4 => "□",
-                            10 | 12 => "✎",
-                            11 => "◎",
-                            16 => "↗",
-                            _ => "",
-                        }
+                    let icon = match id {
+                        1 | 2 => MenuIcon::Glyph("▱"),
+                        3 => MenuIcon::Chat,
+                        4 => MenuIcon::Link,
+                        10 => MenuIcon::Glyph("✎"),
+                        11 => MenuIcon::Glyph("◎"),
+                        12 => MenuIcon::Glyph(if self.extra.draft.plan { "✓" } else { "✎" }),
+                        14 => MenuIcon::Folder,
+                        16 => MenuIcon::Glyph("↗"),
+                        _ => MenuIcon::Glyph(""),
                     };
-                    chatmenu::add_row(menu, *id, label, glyph, false, 0);
+                    chatmenu::add_icon_row(menu, id, label, icon, false, 0);
                 }
             });
         match cmd {
+            17 => {
+                browser::open(self.w, self.font);
+                self.resize();
+            }
             30 => self.send(),
             31 => self.manage_followups(),
             32 => self.resume_follow_up(),

@@ -134,7 +134,7 @@ fn trusted_navigation(url: &str) -> bool {
     )
 }
 
-unsafe fn event_url(
+pub(super) unsafe fn event_url(
     get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>,
 ) -> windows::core::Result<String> {
     let mut uri = PWSTR::null();
