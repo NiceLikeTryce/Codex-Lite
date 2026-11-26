@@ -207,7 +207,7 @@ fn model_order_uses_family_and_sorts_new_versions_first() {
     ids.sort_by_cached_key(|key| strength_order(key));
     assert_eq!(ids, ["gpt-6.4-astra", "gpt-6.0-astra", "gpt-6-10-sol", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-7-codex"]);
 }
-fn title(s: &str) -> String {
+pub(super) fn effort_title(s: &str) -> String {
     match s {
         "xhigh" => "Extra high".into(),
         "ultra" => "Ultra".into(),
@@ -268,7 +268,7 @@ impl App {
                     &self.choice.model
                 }
             });
-        let effort = title(self.effective_effort());
+        let effort = effort_title(self.effective_effort());
         let button = self.btn(MODEL);
         let label = if effort.is_empty() {
             model.to_owned()
@@ -294,28 +294,25 @@ impl App {
                 .map(|(index, _)| index)
                 .collect::<Vec<_>>()
         });
-        let split = available.len() + 1;
+        let first_effort = available.len() + 1;
+        let efforts = self.visible_efforts();
         let result = chatmenu::themed_popup(
             self.w,
             self.btn(MODEL),
             self.font,
             TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
             |menu| {
-                let efforts = CreatePopupMenu();
-                if efforts != 0 {
-                    if let Some(model) = self.effective_model() {
-                        for (i, effort) in model.efforts.iter().enumerate() {
-                            let glyph = if self.effective_effort() == effort {
-                                "✓"
-                            } else {
-                                ""
-                            };
-                            chatmenu::add_row(efforts, split + i, &title(effort), glyph, false, 0);
-                        }
+                let submenu = if efforts.is_empty() { 0 } else { CreatePopupMenu() };
+                if submenu == 0 {
+                    chatmenu::add_row(menu, 0, "No visible thinking strengths", "◷", true, 0);
+                } else {
+                    for (i, effort) in efforts.iter().enumerate() {
+                        let glyph = if self.effective_effort() == effort { "✓" } else { "" };
+                        chatmenu::add_row(submenu, first_effort + i, &effort_title(effort), glyph, false, 0);
                     }
-                    chatmenu::add_row(menu, 3101, "Reasoning effort", "◷", false, efforts);
-                    chatmenu::add_row(menu, 3102, "", "", true, 0);
+                    chatmenu::add_upward_submenu(menu, "Reasoning effort", "◷", submenu);
                 }
+                chatmenu::add_row(menu, 0, "", "", true, 0);
                 if available.is_empty() {
                     chatmenu::add_row(
                         menu,
@@ -342,20 +339,26 @@ impl App {
                 }
             },
         );
-        if result == 0 {
-            return;
-        }
-        if let Some(&index) = available.get(result - 1) {
+        if let Some(&index) = result.checked_sub(1).and_then(|row| available.get(row)) {
             self.choose_model(index);
-        } else if let Some(e) = self
-            .effective_model()
-            .and_then(|m| m.efforts.get(result - split))
-            .cloned()
-        {
-            self.choice.effort = e;
+        } else if let Some(effort) = result.checked_sub(first_effort).and_then(|row| efforts.get(row)) {
+            self.choice.effort.clone_from(effort);
             self.save_picker();
         }
     }
+
+    fn visible_efforts(&self) -> Vec<String> {
+        let Some(model) = self.effective_model() else {
+            return Vec::new();
+        };
+        theme::general(|settings| {
+            model.efforts.iter()
+                .filter(|effort| !settings.hidden_efforts.contains(*effort))
+                .cloned()
+                .collect()
+        })
+    }
+
     pub(super) fn choose_model(&mut self, index: usize) {
         let preferred = self.effective_effort().to_owned();
         let m = &self.catalog[index];

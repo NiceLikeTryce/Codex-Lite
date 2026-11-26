@@ -6436,6 +6436,46 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
     }
 
     #[test]
+    fn blue_transcript_text_without_links_shows_the_pointing_hand() {
+        unsafe {
+            let window = make_resume_test_window();
+            let app = App::new(window, Server::launch(0).unwrap());
+            app.layout();
+            let edit = app.output;
+            document::display(
+                edit,
+                r"{\rtf1\ansi{\colortbl;\red10\green35\blue80;\red170\green211\blue230;\red223\green242\blue248;\red160\green30\blue190;}\fs24\cf1 Navy\cf2  Sky\cf3  Neutral\cf4  Purple\cf2  End\line Plain}"
+                    .into(),
+            );
+            let previous = GetCursor();
+            for (label, expected) in [
+                ("Navy", IDC_HAND),
+                ("Sky", IDC_HAND),
+                ("Neutral", IDC_IBEAM),
+                ("Purple", IDC_IBEAM),
+                ("End", IDC_HAND),
+            ] {
+                let pos = transcript_position(edit, label);
+                let point = POINT { x: pos.x + 2, y: pos.y + 5 };
+                let coordinates = (point.x as isize & 0xffff) | (point.y as isize) << 16;
+                SendMessageW(edit, WM_MOUSEMOVE, 0, coordinates);
+                assert_eq!(GetCursor(), LoadCursorW(0, expected), "{label}");
+            }
+            let last = character_position(edit, transcript_index(edit, "End") + 2);
+            assert_eq!(
+                surface::text_cursor_at(edit, POINT { x: last.x + 2, y: last.y + 5 }, false),
+                IDC_HAND,
+            );
+            assert_eq!(
+                surface::text_cursor_at(edit, POINT { x: last.x + 45, y: last.y + 5 }, false),
+                IDC_IBEAM,
+            );
+            SetCursor(previous);
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
     fn content_hover_keeps_text_cursor_without_searching_the_transcript() {
         unsafe extern "system" fn count_searches(
             h: H, message: u32, w: usize, l: isize, _: usize, count: usize,

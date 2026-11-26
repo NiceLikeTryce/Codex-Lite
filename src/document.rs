@@ -498,51 +498,61 @@ unsafe fn text_document(edit: H) -> Option<windows::Win32::UI::Controls::RichEdi
     IUnknown::from_raw(raw).cast::<ITextDocument>().ok()
 }
 
-pub(super) unsafe fn blue_text_at(edit: H, point: POINT) -> bool {
-    let Some(document) = text_document(edit) else {
+fn blue_foreground(color: i32) -> bool {
+    if color == link_color() as i32 {
+        return true;
+    }
+    if !(0..=0x00ff_ffff).contains(&color) {
         return false;
+    }
+    let (red, green, blue) = (color & 255, (color >> 8) & 255, color >> 16);
+    let chroma = blue - red.min(green);
+    // Cover blue from cyan-blue through blue-violet. Keep neutral text with a
+    // slight cool tint on the I-beam cursor.
+    chroma >= 10
+        && chroma * 7 >= blue
+        && (blue - green) * 6 >= chroma
+        && (red - green) * 3 <= chroma
+}
+
+pub(super) unsafe fn blue_text_at(edit: H, point: POINT) -> bool {
+    use windows::Win32::UI::Controls::RichEdit::{
+        tomAllowOffClient, tomClientCoord, tomConstants, tomEnd, tomStart,
     };
     let character = SendMessageW(edit, EM_CHARFROMPOS, 0, &point as *const _ as isize) as i32;
     if character < 0 {
         return false;
     }
-    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(edit).max(96) as f32;
-    let position = |index: i32| {
-        let mut location: POINT = zeroed();
-        SendMessageW(
-            edit,
-            EM_POSFROMCHAR,
-            &mut location as *mut _ as usize,
-            index as isize,
-        );
-        location
+    let Some(document) = text_document(edit) else {
+        return false;
     };
+    let flags = tomClientCoord.0 | tomAllowOffClient.0;
     // Rich Edit reports the nearest caret boundary, so check the character
-    // on either side and verify the pointer is actually over its text.
+    // on either side using the text range's actual bounds.
     for index in [character, character - 1]
         .into_iter()
         .filter(|&index| index >= 0)
     {
-        let left = position(index);
-        let right = position(index + 1);
-        if point.x < left.x || point.y < left.y || (left.y == right.y && point.x >= right.x) {
-            continue;
-        }
         let Ok(range) = document.Range(index, index + 1) else {
             continue;
         };
-        let Ok(font) = range.GetFont() else { continue };
-        let Ok(color) = font.GetForeColor() else {
-            continue;
-        };
-        let (r, g, b) = (color & 255, (color >> 8) & 255, (color >> 16) & 255);
-        let blue = color == link_color() as i32 || (b > 90 && b > r + 30 && b > g + 20);
-        if !blue {
+        if !range
+            .GetFont()
+            .and_then(|font| font.GetForeColor())
+            .is_ok_and(blue_foreground)
+        {
             continue;
         }
-        let size = font.GetSize().unwrap_or(12.0) * dpi / 72.0;
-        if point.y < left.y + (size * 1.25).ceil() as i32
-            && (left.y == right.y || point.x < left.x + size.ceil() as i32)
+        let mut start: POINT = zeroed();
+        let mut end: POINT = zeroed();
+        if range
+            .GetPoint(tomConstants(flags | tomStart.0 | TA_TOP as i32), &mut start.x, &mut start.y)
+            .is_ok()
+            && range
+                .GetPoint(tomConstants(flags | tomEnd.0 | TA_BOTTOM as i32), &mut end.x, &mut end.y)
+                .is_ok()
+            && (start.x.min(end.x)..start.x.max(end.x)).contains(&point.x)
+            && (start.y..end.y).contains(&point.y)
         {
             return true;
         }

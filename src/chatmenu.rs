@@ -19,6 +19,7 @@ struct MenuDrawing {
     font: HFONT,
     dpi: i32,
     min_width: u32,
+    upward_submenu: Option<(HMENU, u32, HMENU)>,
 }
 thread_local! {
     static DRAWING: RefCell<Option<MenuDrawing>> = const { RefCell::new(None) };
@@ -102,6 +103,147 @@ pub unsafe fn add_row(
     submenu: HMENU,
 ) {
     add_icon_row(menu, id, label, MenuIcon::Glyph(glyph), disabled, submenu);
+}
+
+pub unsafe fn add_upward_submenu(menu: HMENU, label: &str, glyph: &'static str, submenu: HMENU) {
+    let index = GetMenuItemCount(menu) as u32;
+    add_row(menu, 0, label, glyph, false, submenu);
+    DRAWING.with(|drawing| {
+        drawing.borrow_mut().as_mut().unwrap().upward_submenu = Some((menu, index, submenu));
+    });
+}
+
+unsafe extern "system" fn find_submenu_window(code: i32, w: usize, l: isize) -> isize {
+    if code == HC_ACTION as i32 {
+        let message = &*(l as *const CWPSTRUCT);
+        if message.message == WM_WINDOWPOSCHANGING {
+            let submenu = DRAWING.with(|drawing| drawing.borrow().as_ref()?.upward_submenu);
+            let mut info = MENUBARINFO {
+                cbSize: std::mem::size_of::<MENUBARINFO>() as u32,
+                ..zeroed()
+            };
+            if submenu.is_some_and(|(_, _, menu)| {
+                GetMenuBarInfo(message.hwnd, OBJID_CLIENT, 0, &mut info) != 0 && info.hMenu == menu
+            }) {
+                // The thread hook identifies the window. Its subclass can edit the placement.
+                windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                    message.hwnd, Some(position_submenu), 1, 0,
+                );
+            }
+        }
+    }
+    CallNextHookEx(0, code, w, l)
+}
+
+unsafe extern "system" fn position_submenu(
+    window: H,
+    message: u32,
+    w: usize,
+    l: isize,
+    id: usize,
+    _: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    if message == WM_NCDESTROY {
+        RemoveWindowSubclass(window, Some(position_submenu), id);
+    } else if message == WM_WINDOWPOSCHANGING {
+        let position = &mut *(l as *mut WINDOWPOS);
+        if position.flags & (SWP_NOMOVE | SWP_SHOWWINDOW) == SWP_SHOWWINDOW {
+            let menus = DRAWING.with(|drawing| drawing.borrow().as_ref()?.upward_submenu);
+            if let Some((parent, index, _)) = menus {
+                let mut row: RECT = zeroed();
+                let mut menu: RECT = zeroed();
+                if GetMenuItemRect(0, parent, index, &mut row) != 0 && GetWindowRect(window, &mut menu) != 0 {
+                    let monitor = MonitorFromRect(&row, MONITOR_DEFAULTTONEAREST);
+                    let mut bounds = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..zeroed()
+                    };
+                    if GetMonitorInfoW(monitor, &mut bounds) != 0 {
+                        let height = if position.flags & SWP_NOSIZE == 0 {
+                            position.cy
+                        } else {
+                            menu.bottom - menu.top
+                        };
+                        // Keep Windows' chosen side. Move only the submenu's vertical position.
+                        position.y = (row.bottom - height).max(bounds.rcWork.top);
+                    }
+                }
+            }
+        }
+    }
+    DefSubclassProc(window, message, w, l)
+}
+
+#[cfg(test)]
+#[test]
+fn reasoning_submenu_uses_native_cascade_and_opens_upward() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PROBE: Cell<(HMENU, HMENU, u32)> = const { Cell::new((0, 0, 0)) };
+        static RESULT: Cell<Option<(RECT, RECT)>> = const { Cell::new(None) };
+    }
+    unsafe extern "system" fn poll(owner: H, _: u32, _: usize, _: u32) {
+        PROBE.with(|probe| {
+            let (parent, submenu, ticks) = probe.get();
+            let mut row: RECT = zeroed();
+            let mut first: RECT = zeroed();
+            let mut last: RECT = zeroed();
+            probe.set((parent, submenu, ticks + 1));
+            if ticks >= 15 {
+                EndMenu();
+                KillTimer(owner, 1);
+            } else if RESULT.get().is_none()
+                && GetMenuItemRect(0, parent, 0, &mut row) != 0
+                && GetMenuItemRect(0, submenu, 0, &mut first) != 0
+                && GetMenuItemRect(0, submenu, 2, &mut last) != 0
+            {
+                first.bottom = last.bottom;
+                RESULT.set(Some((row, first)));
+                PostThreadMessageW(
+                    GetWindowThreadProcessId(owner, std::ptr::null_mut()), WM_KEYDOWN, 0x0d, 0,
+                );
+            } else {
+                let thread = GetWindowThreadProcessId(owner, std::ptr::null_mut());
+                if let Some(&key) = [0x28, 0x27].get(ticks as usize) {
+                    PostThreadMessageW(thread, WM_KEYDOWN, key, 0);
+                }
+            }
+        });
+    }
+    unsafe {
+        let owner = CreateWindowExW(
+            0, wide("STATIC").as_ptr(), std::ptr::null(), WS_POPUP,
+            0, 0, 32, 32, 0, 0, 0, std::ptr::null(),
+        );
+        assert_ne!(owner, 0);
+        let x = GetSystemMetrics(SM_CXSCREEN) / 2;
+        let y = GetSystemMetrics(SM_CYSCREEN) / 2;
+        let id = popup_at(
+            owner,
+            POINT { x, y },
+            GetStockObject(DEFAULT_GUI_FONT),
+            TPM_BOTTOMALIGN | TPM_NOANIMATION,
+            0,
+            |menu| {
+                let submenu = CreatePopupMenu();
+                for (id, name) in [(1, "High"), (2, "Medium"), (3, "Low")] {
+                    add_row(submenu, id, name, "", false, 0);
+                }
+                add_upward_submenu(menu, "Reasoning effort", "", submenu);
+                add_row(menu, 4, "Model", "", false, 0);
+                PROBE.set((menu, submenu, 0));
+                assert_ne!(SetTimer(owner, 1, 40, Some(poll)), 0);
+            },
+        );
+        KillTimer(owner, 1);
+        DestroyWindow(owner);
+        let (row, submenu) = RESULT.get().expect("keyboard navigation opened the submenu");
+        assert!(submenu.top < row.top, "submenu top {} should start above the parent row {}", submenu.top, row.top);
+        assert!((submenu.bottom - row.bottom).abs() <= 8, "submenu bottom should align with the parent row");
+        assert_eq!(id, 1);
+    }
 }
 
 pub unsafe fn add_icon_row(
@@ -203,8 +345,20 @@ pub unsafe fn popup_at(
         font,
         dpi,
         min_width,
+        upward_submenu: None,
     }));
     populate(menu);
+    let upward = DRAWING.with(|state| state.borrow().as_ref().unwrap().upward_submenu.is_some());
+    let hook = if upward {
+        SetWindowsHookExW(
+            WH_CALLWNDPROC,
+            Some(find_submenu_window),
+            0,
+            GetWindowThreadProcessId(owner, std::ptr::null_mut()),
+        )
+    } else {
+        0
+    };
     let background = CreateSolidBrush(theme::color(appearance::SURFACE));
     let mut style: MENUINFO = zeroed();
     style.cbSize = std::mem::size_of::<MENUINFO>() as u32;
@@ -220,6 +374,9 @@ pub unsafe fn popup_at(
         owner,
         std::ptr::null(),
     );
+    if hook != 0 {
+        UnhookWindowsHookEx(hook);
+    }
     DestroyMenu(menu);
     DeleteObject(background);
     DRAWING.replace(previous);
@@ -282,6 +439,7 @@ fn font_menu_previews_are_measured_in_their_own_font() {
             font: base,
             dpi: 96,
             min_width: 0,
+            upward_submenu: None,
         }));
         let sample = "WWWWWWWWWWWWWWWWWWWW";
         add_row(menu, 1, sample, "", false, 0);

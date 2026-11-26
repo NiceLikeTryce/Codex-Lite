@@ -57,6 +57,8 @@ pub const MODEL_LIST: i32 = 2327;
 const MODEL_COUNT: i32 = 2328;
 const MODEL_COUNT_TOP: i32 = 158;
 const MODEL_LIST_TOP: i32 = 187;
+pub const EFFORT_LIST: i32 = 2339;
+const EFFORT_HEADING: i32 = 2340;
 const BACK_TOP: i32 = 108 + SECTIONS.len() as i32 * 31 + 3;
 const MODEL_ACTIVATED: u32 = 0x4000;
 const GENERAL_EFFORT: i32 = 2251;
@@ -100,6 +102,7 @@ const TASKS: i32 = 2243;
 const ACCOUNT_SETTINGS: i32 = 2240;
 thread_local! {
 static MODEL_CATALOG: RefCell<Vec<(String, String)>> = const{RefCell::new(Vec::new())};
+static EFFORT_CATALOG: RefCell<Vec<String>> = const{RefCell::new(Vec::new())};
 static MODEL_CHOICES: RefCell<Vec<(String, String)>> = const{RefCell::new(Vec::new())};
 static PLAN:RefCell<String>=const{RefCell::new(String::new())};}
 const PRESET: i32 = 2242;
@@ -269,6 +272,15 @@ fn set_catalog(catalog: &[Model]) {
             .map(|model| (model.key.clone(), model.name.clone()))
             .collect();
     });
+    EFFORT_CATALOG.with(|stored| {
+        let mut efforts = stored.borrow_mut();
+        *efforts = EFFORTS.iter().skip(1).rev().map(|(id, _)| (*id).into()).collect();
+        for effort in catalog.iter().flat_map(|model| &model.efforts) {
+            if !effort.is_empty() && !efforts.contains(effort) {
+                efforts.push(effort.clone());
+            }
+        }
+    });
 }
 
 fn rebuild_model_choices(settings: &theme::GeneralSettings) {
@@ -311,7 +323,7 @@ unsafe fn refresh_model_choices(h: H, settings: &theme::GeneralSettings) {
     });
 }
 
-unsafe extern "system" fn model_list_proc(
+unsafe extern "system" fn visibility_list_proc(
     list: H,
     message: u32,
     w: usize,
@@ -321,7 +333,7 @@ unsafe extern "system" fn model_list_proc(
 ) -> isize {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     if message == WM_NCDESTROY {
-        RemoveWindowSubclass(list, Some(model_list_proc), id);
+        RemoveWindowSubclass(list, Some(visibility_list_proc), id);
     }
     if message == WM_GETDLGCODE && l != 0 && (*(l as *const MSG)).wParam == 0x20 {
         return DLGC_WANTMESSAGE as isize;
@@ -333,7 +345,7 @@ unsafe extern "system" fn model_list_proc(
         PostMessageW(
             GetParent(list),
             WM_COMMAND,
-            MODEL_LIST as usize | ((MODEL_ACTIVATED as usize) << 16),
+            GetDlgCtrlID(list) as usize | ((MODEL_ACTIVATED as usize) << 16),
             0,
         );
     }
@@ -384,7 +396,7 @@ unsafe fn refresh_model_rows(h: H, settings: &theme::GeneralSettings) {
     });
     set(
         GetDlgItem(h, MODEL_COUNT),
-        &format!("{shown} shown   ·   {hidden} hidden"),
+        &format!("Models · {shown} shown · {hidden} hidden"),
     );
     if SendMessageW(list, LB_GETCOUNT, 0, 0) == 0 {
         let msg = "Waiting for the model catalog…";
@@ -410,6 +422,48 @@ unsafe fn selected_model(h: H) -> Option<String> {
             .get(index as usize)
             .map(|(key, _)| key.clone())
     })
+}
+
+unsafe fn refresh_effort_rows(h: H, settings: &theme::GeneralSettings) {
+    let list = GetDlgItem(h, EFFORT_LIST);
+    let selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
+    let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+    let visible = GetWindowLongPtrW(list, GWL_STYLE) & WS_VISIBLE as isize != 0;
+    if visible {
+        SendMessageW(list, WM_SETREDRAW, 0, 0);
+    }
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    EFFORT_CATALOG.with(|catalog| {
+        for effort in catalog.borrow().iter() {
+            let name = models::effort_title(effort);
+            let status = if settings.hidden_efforts.contains(effort) {
+                "Hidden from picker"
+            } else {
+                "Shown in picker"
+            };
+            let caption = wide(&format!("{name}\t{status}"));
+            SendMessageW(list, LB_ADDSTRING, 0, caption.as_ptr() as isize);
+        }
+    });
+    SendMessageW(list, LB_SETCURSEL, selected as usize, 0);
+    SendMessageW(list, LB_SETTOPINDEX, top as usize, 0);
+    if visible {
+        SendMessageW(list, WM_SETREDRAW, 1, 0);
+        InvalidateRect(list, std::ptr::null(), 1);
+    }
+}
+
+unsafe fn toggle_effort(h: H, draft: &mut Settings) {
+    read_selections(h, draft);
+    let row = SendDlgItemMessageW(h, EFFORT_LIST, LB_GETCURSEL, 0, 0);
+    EFFORT_CATALOG.with(|catalog| {
+        if let Some(effort) = catalog.borrow().get(row as usize) {
+            if !draft.general.hidden_efforts.remove(effort) {
+                draft.general.hidden_efforts.insert(effort.clone());
+            }
+        }
+    });
+    refresh_effort_rows(h, &draft.general);
 }
 
 unsafe extern "system" fn slider_proc(window: H, message: u32, w: usize, l: isize, id: usize, _: usize) -> isize {
@@ -451,6 +505,7 @@ pub unsafe fn refresh_catalog(h: H, models: &[Model], draft: &mut Settings) {
     set_catalog(models);
     refresh_model_choices(h, &draft.general);
     refresh_model_rows(h, &draft.general);
+    refresh_effort_rows(h, &draft.general);
     SendDlgItemMessageW(
         h,
         MODEL_LIST,
@@ -785,6 +840,7 @@ unsafe fn read_selections(h: H, s: &mut Settings) {
 unsafe fn sync(h: H, s: &Settings) {
     refresh_model_choices(h, &s.general);
     refresh_model_rows(h, &s.general);
+    refresh_effort_rows(h, &s.general);
     let effort = EFFORTS
         .iter()
         .position(|(id, _)| *id == s.general.effort)
@@ -1109,7 +1165,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             97,
             &effort_labels,
         );
-        label("Choose which models appear in the composer.", 216, 125, 455);
+        label("Choose what appears in the composer picker.", 216, 125, 455);
         make(
             "STATIC",
             "",
@@ -1120,26 +1176,32 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             229,
             25,
         );
-        let model_list = make(
-            "LISTBOX",
-            "",
-            WS_TABSTOP
-                | WS_VSCROLL
-                | (LBS_NOTIFY | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED) as u32,
-            MODEL_LIST,
-            216,
-            MODEL_LIST_TOP,
-            229,
-            143,
+        make(
+            "STATIC", "Thinking strengths", SS_CENTERIMAGE | SS_NOPREFIX,
+            EFFORT_HEADING, 455, MODEL_COUNT_TOP, 179, 25,
         );
-        SendMessageW(model_list, LB_SETITEMHEIGHT, 0, px(46) as isize);
-        appearance::install_hover(model_list);
-        windows_sys::Win32::UI::Shell::SetWindowSubclass(
-            model_list,
-            Some(model_list_proc),
-            2327,
-            0,
-        );
+        for (id, x, width) in [(MODEL_LIST, 216, 229), (EFFORT_LIST, 455, 179)] {
+            let list = make(
+                "LISTBOX",
+                "",
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | (LBS_NOTIFY | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED) as u32,
+                id,
+                x,
+                MODEL_LIST_TOP,
+                width,
+                143,
+            );
+            SendMessageW(list, LB_SETITEMHEIGHT, 0, px(46) as isize);
+            appearance::install_hover(list);
+            windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                list,
+                Some(visibility_list_proc),
+                id as usize,
+                0,
+            );
+        }
         group.set(WORKFLOW as isize);
         heading("Workflow");
         for (id, caption, y, choices) in [
@@ -1427,6 +1489,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         for (group, target, name) in [
             (MODELS, GENERAL_MODEL, "Default model"),
             (MODELS, GENERAL_EFFORT, "Default thinking strength"),
+            (MODELS, EFFORT_LIST, "Show or hide thinking strengths"),
             (APPEARANCE, PRESET, "Theme preset"),
             (WORKFLOW, FOLLOW_UP, "Follow-up behavior"),
             (APPEARANCE, PHOTO, "Wallpaper background image"),
@@ -1499,7 +1562,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             usage_page::draw(item);
             return 1;
         }
-        if item.CtlID == MODEL_LIST as u32 {
+        if matches!(item.CtlID as i32, MODEL_LIST | EFFORT_LIST) {
             appearance::draw_model_result(item);
             return 1;
         }
@@ -1617,6 +1680,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         id if SECTIONS.iter().any(|(section_id, _)| *section_id == id) => navigate(h, id),
         SEARCH if (w >> 16) as u32 == EN_CHANGE => search_settings(h),
         MODEL_LIST if (w >> 16) as u32 == MODEL_ACTIVATED => toggle_model(h, &mut *ptr),
+        EFFORT_LIST if (w >> 16) as u32 == MODEL_ACTIVATED => toggle_effort(h, &mut *ptr),
         SEARCH_RESULTS if (w >> 16) as u32 == LBN_DBLCLK => open_search_result(h),
         id if (remote::REFRESH..=remote::KEEP_AWAKE).contains(&(id as usize)) => {
             PostMessageW(GetParent(h), remote::COMMAND, id as usize, 0);
@@ -1728,6 +1792,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         }
         IDOK if GetFocus() == GetDlgItem(h, SEARCH_RESULTS) => open_search_result(h),
         IDOK if GetFocus() == GetDlgItem(h, MODEL_LIST) => toggle_model(h, &mut *ptr),
+        IDOK if GetFocus() == GetDlgItem(h, EFFORT_LIST) => toggle_effort(h, &mut *ptr),
         IDOK => {
             read_general(h, &mut *ptr);
             match (*ptr).commit() {
@@ -1993,14 +2058,19 @@ pub unsafe fn layout_usage(pane: H) {
         );
     };
     let model_width = (width / 2).max(px(229)).min(width);
+    let effort_left = left + model_width + px(10);
+    let effort_width = right - effort_left;
+    let list_height = (footer - px(MODEL_LIST_TOP + 16)).max(px(90));
     place(MODEL_COUNT, left, px(MODEL_COUNT_TOP), model_width, px(25));
     place(
         MODEL_LIST,
         left,
         px(MODEL_LIST_TOP),
         model_width,
-        (footer - px(MODEL_LIST_TOP + 16)).max(px(90)),
+        list_height,
     );
+    place(EFFORT_HEADING, effort_left, px(MODEL_COUNT_TOP), effort_width, px(25));
+    place(EFFORT_LIST, effort_left, px(MODEL_LIST_TOP), effort_width, list_height);
     place(IDCANCEL, px(12), px(BACK_TOP), px(174), px(32));
     place(IDOK, px(222), footer, px(109), px(32));
     let reset_defaults_x = right - px(130);
@@ -2154,6 +2224,7 @@ mod tests {
             draft.colors[0] = 0xffffff;
             draft.image = "custom.png".into();
             draft.startup = 2;
+            set_catalog(&[]);
             let h = CreateDialogIndirectParamW(
                 GetModuleHandleW(std::ptr::null()),
                 TEMPLATE.as_ptr().cast(),
@@ -2207,12 +2278,21 @@ mod tests {
                 (back.left, back.top),
                 (12 * scale / 96, BACK_TOP * scale / 96)
             );
-            for id in [GENERAL_MODEL, GENERAL_EFFORT] {
+            for id in [GENERAL_MODEL, GENERAL_EFFORT, EFFORT_LIST] {
                 assert_eq!(
                     GetWindowLongPtrW(GetDlgItem(h, id), GWLP_USERDATA),
                     MODELS as isize
                 );
             }
+            let default_effort = draft.general.effort.clone();
+            let effort_list = GetDlgItem(h, EFFORT_LIST);
+            SendMessageW(effort_list, LB_SETCURSEL, 0, 0);
+            let toggle = EFFORT_LIST as usize | ((MODEL_ACTIVATED as usize) << 16);
+            SendMessageW(h, WM_COMMAND, toggle, 0);
+            assert!(draft.general.hidden_efforts.contains("ultra"));
+            assert_eq!(draft.general.effort, default_effort);
+            SendMessageW(h, WM_COMMAND, toggle, 0);
+            assert!(draft.general.hidden_efforts.is_empty());
             assert_eq!(settings_tab(LEGACY_WALLPAPER_TAB), Some(APPEARANCE));
             assert_eq!(GetDlgItem(h, LEGACY_WALLPAPER_TAB), 0);
             for id in [PHOTO, BACKGROUND, PLACEMENT, TRANSPARENCY, BLUR] {

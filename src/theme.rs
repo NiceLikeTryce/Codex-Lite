@@ -175,6 +175,7 @@ pub struct GeneralSettings {
     pub model: String,
     pub visibility: models::Visibility,
     pub effort: String,
+    pub hidden_efforts: std::collections::BTreeSet<String>,
     pub content_font: u32,
     pub content_face: FontFamily,
     pub code_font: u32,
@@ -186,6 +187,7 @@ impl Default for GeneralSettings {
             model: "gpt-6.2-sol".into(),
             visibility: models::Visibility::default(),
             effort: "high".into(),
+            hidden_efforts: Default::default(),
             content_font: 15,
             content_face: FontFamily::default(),
             code_font: 13,
@@ -212,6 +214,10 @@ impl GeneralSettings {
                 .as_str()
                 .unwrap_or(&defaults.effort)
                 .to_owned(),
+            hidden_efforts: entries(&value["hiddenEfforts"])
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
             content_font: size("contentFont", defaults.content_font),
             content_face: FontFamily::read(&value["contentFontFamily"]).unwrap_or_default(),
             code_font: size("codeFont", defaults.code_font),
@@ -625,6 +631,7 @@ impl Settings {
             serde_json::to_vec_pretty(
                 &json!({"preset":PRESETS[self.preset],"deepColors":self.deep_colors,"deepWallpaper":self.deep_wall,"colors":self.colors,"scrollbarColors":self.scrollbar_colors,"wallpaper":self.image,"placement":PLACEMENTS[self.placement],"blur":self.blur,"transparency":self.transparency,"showBackground":self.background,"autoUsage":self.auto_usage,
                     "general": {"model":self.general.model,"effort":self.general.effort,"modelVisibility":self.general.visibility.stored(),
+                        "hiddenEfforts":self.general.hidden_efforts,
                     "contentFont":self.general.content_font,"contentFontFamily":self.general.content_face.name(),"codeFont":self.general.code_font,
                     "notifications":self.general.notifications.key()},
                     "workflow": {"preventSleep":self.workflow.prevent_sleep,"workspace":self.workflow.workspace,
@@ -1182,6 +1189,7 @@ mod tests {
         s.general.code_font = 16;
         s.general.model = String::new();
         s.general.effort = "medium".into();
+        s.general.hidden_efforts.insert("ultra".into());
         s.general.notifications = CompletionAlerts::Always;
         s.scrollbar_colors[CUSTOM_PRESET] = Some(bgr(0xac8460));
         s.workflow = WorkflowSettings {

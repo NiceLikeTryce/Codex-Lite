@@ -1069,7 +1069,7 @@ pub unsafe fn install_hover(control: H) {
 }
 
 unsafe fn is_row_list(control: H) -> bool {
-    matches!(GetDlgCtrlID(control), id if id as usize == LIST || id == options::SEARCH_RESULTS || id == options::MODEL_LIST)
+    matches!(GetDlgCtrlID(control), id if id as usize == LIST || matches!(id, options::SEARCH_RESULTS | options::MODEL_LIST | options::EFFORT_LIST))
 }
 
 unsafe fn invalidate_hover(control: H, item: isize) {
