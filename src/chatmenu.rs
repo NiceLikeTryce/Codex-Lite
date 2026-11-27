@@ -1089,7 +1089,9 @@ impl App {
             let inactive = self.busy || self.loading;
             add(menu, NEW, "New chat", "+", !self.can_new_chat());
             add(menu, REFRESH_CHAT, "Refresh", "↻", !self.online);
-            if theme::client(|settings| settings.antigravity) {
+            if self.server.antigravity {
+                add(menu, 15, "Open Codex window", "↗", false);
+            } else if theme::client(|settings| settings.antigravity) {
                 add(menu, 15, "Open Antigravity window", "↗", false);
             }
             if has_chat {
@@ -1176,6 +1178,13 @@ impl App {
                 json!({"threadId":self.selected,"cwd":self.workspace}),
             ),
             14 => self.branch_points(self.selected.clone(), None),
+            15 if self.server.antigravity => {
+                if let Err(error) = std::env::current_exe()
+                    .and_then(|exe| std::process::Command::new(exe).spawn())
+                {
+                    self.info(&error.to_string());
+                }
+            }
             15 => self.open_antigravity_window(false),
             7 => {
                 if let Err(e) = std::env::current_exe().and_then(|p| {
