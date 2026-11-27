@@ -1052,12 +1052,16 @@ unsafe extern "system" fn edit_hint_proc(
     if was_empty.is_some_and(|empty| empty != (GetWindowTextLengthW(h) == 0)) {
         InvalidateRect(h, std::ptr::null(), 1);
     }
-    let hint = if field == options::SEARCH {
-        "Search settings"
-    } else if is_search {
-        "Search chats"
-    } else {
-        "Work with Codex Lite"
+    let hint = || {
+        if field == options::SEARCH {
+            "Search settings"
+        } else if is_search {
+            "Search chats"
+        } else if antigravity::requested() {
+            "Work with Antigravity"
+        } else {
+            "Work with Codex Lite"
+        }
     };
     match message {
         WM_SIZE | WM_SETFONT if is_search => format_search(h),
@@ -1077,12 +1081,12 @@ unsafe extern "system" fn edit_hint_proc(
         }
         WM_PAINT => {
             let dc = GetDC(h);
-            draw_edit_hint(h, dc, hint);
+            draw_edit_hint(h, dc, hint());
             if dc != 0 {
                 ReleaseDC(h, dc);
             }
         }
-        WM_PRINTCLIENT => draw_edit_hint(h, w as HDC, hint),
+        WM_PRINTCLIENT => draw_edit_hint(h, w as HDC, hint()),
         _ => {}
     }
     result
