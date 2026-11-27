@@ -133,6 +133,14 @@ unsafe fn window_menu(window: H) -> Option<HMENU> {
     (GetMenuBarInfo(window, OBJID_CLIENT, 0, &mut info) != 0).then_some(info.hMenu)
 }
 
+fn is_primary_menu(menu: HMENU) -> bool {
+    DRAWING.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|drawing| drawing.menus.first() == Some(&menu))
+    })
+}
+
 unsafe fn set_system_menu_frame(window: H, use_system: bool) {
     let policy = if use_system {
         DWMNCRP_USEWINDOWSTYLE
@@ -187,7 +195,11 @@ unsafe extern "system" fn find_menu_window(code: i32, w: usize, l: isize) -> isi
                     false
                 });
                 if attached {
-                    stage_menu(window);
+                    // Win32 can fail to reveal a layered cascade after it opens.
+                    // Its child menus use native painting with our rounded region.
+                    if is_primary_menu(menu) {
+                        stage_menu(window);
+                    }
                     set_system_menu_frame(window, false);
                 }
             }
@@ -328,6 +340,7 @@ unsafe extern "system" fn menu_window_proc(
             let position = &mut *(l as *mut WINDOWPOS);
             if position.flags & SWP_SHOWWINDOW != 0
                 && (GetPropW(window, STAGED_MENU) == 0 || IsWindowVisible(window) == 0)
+                && window_menu(window).is_some_and(is_primary_menu)
             {
                 stage_menu(window);
             }
@@ -480,7 +493,7 @@ fn reasoning_submenu_uses_native_cascade_and_opens_upward() {
         static PROBE: Cell<(HMENU, HMENU, u32)> = const { Cell::new((0, 0, 0)) };
         static RESULT: Cell<Option<(RECT, RECT, bool, bool)>> = const { Cell::new(None) };
     }
-    unsafe fn rounded(menu: HMENU) -> bool {
+    unsafe fn styled_menu(menu: HMENU, cascade: bool) -> bool {
         let window = DRAWING.with(|slot| {
             slot.borrow()
                 .as_ref()?
@@ -533,7 +546,13 @@ fn reasoning_submenu_uses_native_cascade_and_opens_upward() {
         DeleteDC(dc);
         ReleaseDC(0, screen);
         DeleteObject(region);
-        valid && flat_edges && (revealed || GetPropW(window, STAGED_MENU) == 0)
+        let drawable = if cascade {
+            GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED as isize == 0
+                && GetPropW(window, STAGED_MENU) == 0
+        } else {
+            revealed || GetPropW(window, STAGED_MENU) == 0
+        };
+        valid && flat_edges && drawable
     }
     unsafe extern "system" fn poll(owner: H, _: u32, _: usize, _: u32) {
         PROBE.with(|probe| {
@@ -551,7 +570,12 @@ fn reasoning_submenu_uses_native_cascade_and_opens_upward() {
                 && GetMenuItemRect(0, submenu, 2, &mut last) != 0
             {
                 first.bottom = last.bottom;
-                RESULT.set(Some((row, first, rounded(parent), rounded(submenu))));
+                RESULT.set(Some((
+                    row,
+                    first,
+                    styled_menu(parent, false),
+                    styled_menu(submenu, true),
+                )));
                 PostThreadMessageW(
                     GetWindowThreadProcessId(owner, std::ptr::null_mut()),
                     WM_KEYDOWN,

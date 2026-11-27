@@ -304,12 +304,12 @@ impl App {
             self.btn(MODEL),
             TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
             |menu| {
-                let submenu = if efforts.is_empty() || self.server.antigravity {
+                let submenu = if efforts.is_empty() {
                     0
                 } else {
                     CreatePopupMenu()
                 };
-                if efforts.is_empty() {
+                if submenu == 0 {
                     let message = if self.server.antigravity
                         && self.effective_model().is_some_and(|model| model.efforts.is_empty())
                     {
@@ -326,19 +326,6 @@ impl App {
                         0,
                     );
                 } else {
-                    let effort_menu = if submenu == 0 {
-                        chatmenu::add_icon_row(
-                            menu,
-                            0,
-                            "Reasoning effort",
-                            appearance::MenuIcon::Reasoning,
-                            true,
-                            0,
-                        );
-                        menu
-                    } else {
-                        submenu
-                    };
                     for (i, effort) in efforts.iter().enumerate() {
                         let glyph = if self.effective_effort() == effort {
                             "✓"
@@ -346,7 +333,7 @@ impl App {
                             ""
                         };
                         chatmenu::add_row(
-                            effort_menu,
+                            submenu,
                             first_effort + i,
                             &effort_title(effort),
                             glyph,
@@ -354,14 +341,12 @@ impl App {
                             0,
                         );
                     }
-                    if submenu != 0 {
-                        chatmenu::add_upward_submenu(
-                            menu,
-                            "Reasoning effort",
-                            appearance::MenuIcon::Reasoning,
-                            submenu,
-                        );
-                    }
+                    chatmenu::add_upward_submenu(
+                        menu,
+                        "Reasoning effort",
+                        appearance::MenuIcon::Reasoning,
+                        submenu,
+                    );
                 }
                 chatmenu::add_row(menu, 0, "", "", true, 0);
                 if available.is_empty() {
