@@ -100,7 +100,16 @@ unsafe fn poll_antigravity(h: H) {
                 if let Some(signed_in) = antigravity_account::cached_sign_in() {
                     account.signed_in = signed_in;
                 }
-                set(GetDlgItem(h, ANTIGRAVITY_USAGE), usage.message());
+                set(GetDlgItem(h, ANTIGRAVITY_USAGE), &usage.message());
+                if antigravity::requested() {
+                    APP.with(|slot| {
+                        if let Ok(mut slot) = slot.try_borrow_mut() {
+                            if let Some(app) = slot.as_mut().filter(|app| app.server.antigravity) {
+                                app.show_limits(&usage.rate_limits());
+                            }
+                        }
+                    });
+                }
                 account.usage = None;
             }
             Err(TryRecvError::Disconnected) => {
@@ -163,7 +172,7 @@ unsafe fn antigravity_command(h: H, id: i32) {
                 state.signed_in = false;
                 state.usage = None;
                 set(GetDlgItem(h, ANTIGRAVITY_STATUS), "Signed out of Antigravity.");
-                set(GetDlgItem(h, ANTIGRAVITY_USAGE), antigravity_account::Usage::SignedOut.message());
+                set(GetDlgItem(h, ANTIGRAVITY_USAGE), &antigravity_account::Usage::SignedOut.message());
             })
         }
         ANTIGRAVITY_SIGN_IN | ANTIGRAVITY_GET_CODE => {
@@ -487,18 +496,23 @@ fn rebuild_model_choices(settings: &theme::GeneralSettings) {
     MODEL_CHOICES.with(|choices| {
         let mut choices = choices.borrow_mut();
         choices.clear();
-        choices.push((String::new(), "Use Codex account default".into()));
+        let (label, fallback) = if antigravity::requested() {
+            ("Use Antigravity default", "")
+        } else {
+            ("Use Codex account default", "gpt-6.2-sol")
+        };
+        choices.push((String::new(), label.into()));
         MODEL_CATALOG.with(|catalog| {
             choices.extend(
                 catalog
                     .borrow()
                     .iter()
-                    .filter(|(key, _)| settings.visibility.visible(key, &settings.model))
+                    .filter(|(key, _)| settings.visibility.visible(key, settings.selected_model()))
                     .cloned(),
             );
         });
-        for id in [settings.model.as_str(), "gpt-6.2-sol"] {
-            if settings.visibility.visible(id, &settings.model)
+        for id in [settings.selected_model(), fallback] {
+            if settings.visibility.visible(id, settings.selected_model())
                 && !choices.iter().any(|(key, _)| key == id)
             {
                 choices.push((id.to_owned(), id.to_owned()));
@@ -513,7 +527,7 @@ unsafe fn refresh_model_choices(h: H, settings: &theme::GeneralSettings) {
         let choices = choices.borrow();
         let chosen = choices
             .iter()
-            .position(|(id, _)| id == &settings.model)
+            .position(|(id, _)| id == settings.selected_model())
             .unwrap_or(0);
         let list = (*dropdowns(h))
             .get_mut(&GENERAL_MODEL)
@@ -570,10 +584,10 @@ unsafe fn refresh_model_rows(h: H, settings: &theme::GeneralSettings) {
     MODEL_CATALOG.with(|catalog| {
         let catalog = catalog.borrow();
         for (index, (key, name)) in catalog.iter().enumerate() {
-            let in_picker = settings.visibility.visible(key, &settings.model);
+            let in_picker = settings.visibility.visible(key, settings.selected_model());
             shown += usize::from(in_picker);
             hidden += usize::from(!in_picker);
-            let status = if key == &settings.model {
+            let status = if key == settings.selected_model() {
                 "Default for new chats"
             } else if in_picker {
                 "Shown in picker"
@@ -691,8 +705,8 @@ unsafe extern "system" fn slider_proc(window: H, message: u32, w: usize, l: isiz
 
 unsafe fn toggle_model(h: H, draft: &mut Settings) {
     read_selections(h, draft);
-    if let Some(key) = selected_model(h).filter(|key| key != &draft.general.model) {
-        let visible = draft.general.visibility.visible(&key, &draft.general.model);
+    if let Some(key) = selected_model(h).filter(|key| key != draft.general.selected_model()) {
+        let visible = draft.general.visibility.visible(&key, draft.general.selected_model());
         draft.general.visibility.set(&key, !visible);
         refresh_model_choices(h, &draft.general);
         refresh_model_rows(h, &draft.general);
@@ -948,11 +962,13 @@ unsafe fn read_selections(h: H, s: &mut Settings) {
     let read = |id| current_choice(h, id);
     MODEL_CHOICES.with(|choices| {
         if let Some((id, _)) = choices.borrow().get(read(GENERAL_MODEL)) {
-            s.general.model.clone_from(id);
+            if antigravity::requested() { s.general.antigravity_model.clone_from(id); }
+            else { s.general.model.clone_from(id); }
         }
     });
     if let Some((id, _)) = EFFORTS.get(read(GENERAL_EFFORT)) {
-        s.general.effort = (*id).into();
+        if antigravity::requested() { s.general.antigravity_effort = (*id).into(); }
+        else { s.general.effort = (*id).into(); }
     }
     s.general.content_font = (read(CONTENT_SIZE).min(16) + 10) as u32;
     s.general.content_face = theme::FontFamily::from_index(read(CONTENT_FACE));
@@ -983,7 +999,7 @@ unsafe fn sync(h: H, s: &Settings) {
     refresh_effort_rows(h, &s.general);
     let effort = EFFORTS
         .iter()
-        .position(|(id, _)| *id == s.general.effort)
+        .position(|(id, _)| *id == s.general.selected_effort())
         .unwrap_or(0);
     select_choice(h, GENERAL_EFFORT, effort);
     select_choice(h, CONTENT_SIZE, (s.general.content_font - 10) as usize);
@@ -1507,7 +1523,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         button("Edit keyboard shortcuts", EDIT_SHORTCUTS, 216, 122, 260);
         button("Reset keyboard shortcuts", RESET_SHORTCUTS, 216, 168, 260);
         group.set(ACCOUNT as isize);
-        heading("Account & tasks");
+        heading(if antigravity::requested() { "Antigravity account" } else { "Account & tasks" });
         let plan = PLAN.with(|value| value.borrow().clone());
         let profile = make(
             "STATIC",
@@ -1519,12 +1535,16 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             458,
             34,
         );
-        if plan.is_empty() {
-            set(profile, "ChatGPT sign-in pending");
+        if antigravity::requested() {
+            set(profile, "Antigravity CLI");
+        } else {
+            if plan.is_empty() {
+                set(profile, "ChatGPT sign-in pending");
+            }
+            button("Manage ChatGPT account ↗", ACCOUNT_SETTINGS, 216, 119, 243);
+            button("Scheduled tasks…", TASKS, 216, 174, 200);
         }
-        button("Manage ChatGPT account ↗", ACCOUNT_SETTINGS, 216, 119, 243);
         button("View account usage", ACCOUNT_USAGE, 470, 119, 204);
-        button("Scheduled tasks…", TASKS, 216, 174, 200);
         button("Archived chats…", archive::BUTTON, 216, 215, 200);
         group.set(CONNECTIONS as isize);
         heading("Connections");
@@ -1536,6 +1556,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         button("Get code", ANTIGRAVITY_GET_CODE, 503, 111, 78);
         button("Enter code", ANTIGRAVITY_ENTER_CODE, 588, 111, 86);
         make("STATIC", "", SS_NOPREFIX, ANTIGRAVITY_STATUS, 216, 148, 458, 28);
+        if !antigravity::requested() {
         make(
             "STATIC",
             "Remote control is off",
@@ -1576,6 +1597,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             300,
             30,
         );
+        }
         group.set(USAGE_SECTION as isize);
         heading(if antigravity::requested() { "Antigravity Usage" } else { "Usage" });
         if antigravity::requested() {

@@ -12,6 +12,12 @@ Open **+ → Browser** for a web preview beside the chat. Enter a website or loc
 
 In chats created with this version, **Share tab** lets Codex inspect, screenshot, click, fill, scroll, and navigate within the current site. **Stop sharing** revokes access. Closing the panel releases its WebView2 controller, and switching chats closes the panel.
 
+## Antigravity mode
+
+Enable Antigravity and sign in under **Settings → Connections**, then open an Antigravity chat. The footer shows the selected model group's weekly quota. **Settings → Usage** shows the weekly and five-hour quotas Google reports.
+
+Antigravity chats support image attachments, context usage, file-change previews, and local renaming and archiving. Codex account services, project sharing, remote hosting, and scheduled tasks use the Codex window.
+
 ## Screenshots
 
 | Pinned and Other expanded | Pinned and Other collapsed |

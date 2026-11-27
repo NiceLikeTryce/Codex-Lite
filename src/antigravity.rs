@@ -1,10 +1,12 @@
 //! Adapt the experimental Antigravity window to the chat events used by Codex Lite.
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{ChildStdin, ChildStdout},
+    process::{ChildStdin, ChildStdout, Command, Stdio},
     sync::mpsc::{self, Receiver, SyncSender},
 };
 
@@ -42,6 +44,8 @@ pub(super) fn executable() -> io::Result<PathBuf> {
 enum Input {
     Client(Value),
     Agent(Value),
+    Limits(Value),
+    Models(Value),
     Closed,
 }
 
@@ -62,6 +66,7 @@ pub(super) fn bridge(
         }
         let _ = from_client.send(Input::Closed);
     });
+    let from_work = tx.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(output).lines().map_while(Result::ok) {
             if let Ok(event) = serde_json::from_str(&line) {
@@ -82,8 +87,64 @@ pub(super) fn bridge(
             }
         };
         let mut adapter = Adapter::new(path);
+        let mut quota_cache: Option<(std::time::Instant, Value)> = None;
+        let mut quota_requests = Vec::new();
+        let mut model_cache = None;
+        let mut model_requests = Vec::new();
         for input in rx {
             match input {
+                Input::Client(value) if value["method"] == "account/rateLimits/read" => {
+                    let id = value["id"].clone();
+                    if let Some((_, cached)) = quota_cache
+                        .as_ref()
+                        .filter(|(time, _)| time.elapsed() < std::time::Duration::from_secs(20))
+                    {
+                        adapter.reply(id, cached.clone());
+                    } else {
+                        quota_requests.push(id);
+                        if quota_requests.len() == 1 {
+                            let work = from_work.clone();
+                            std::thread::spawn(move || {
+                                let result = antigravity_account::read_usage().rate_limits();
+                                let _ = work.send(Input::Limits(result));
+                            });
+                        }
+                    }
+                }
+                Input::Limits(result) => {
+                    for id in quota_requests.drain(..) {
+                        adapter.reply(id, result.clone());
+                    }
+                    quota_cache = Some((std::time::Instant::now(), result));
+                }
+                Input::Client(value)
+                    if value["method"] == "model/list"
+                        && strv(&value["params"], "threadId").is_empty() =>
+                {
+                    let id = value["id"].clone();
+                    if let Some(cached) = &model_cache {
+                        adapter.reply(id, Value::clone(cached));
+                    } else {
+                        model_requests.push(id);
+                        if model_requests.len() == 1 {
+                            let work = from_work.clone();
+                            std::thread::spawn(move || {
+                                let _ = work.send(Input::Models(read_models()));
+                            });
+                        }
+                    }
+                }
+                Input::Models(result) => {
+                    for id in model_requests.drain(..) {
+                        adapter.reply(id, result.clone());
+                    }
+                    if result["data"]
+                        .as_array()
+                        .is_some_and(|models| !models.is_empty())
+                    {
+                        model_cache = Some(result);
+                    }
+                }
                 Input::Client(value) => adapter.client(value),
                 Input::Agent(value) => adapter.agent(value),
                 Input::Closed => break,
@@ -112,6 +173,66 @@ pub(super) fn bridge(
     });
 }
 
+fn cli_models(list: &str) -> Value {
+    let mut models: Vec<Value> = Vec::new();
+    for (id, title) in list
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .take(100)
+    {
+        let (key, effort) = id
+            .rsplit_once('-')
+            .filter(|(_, effort)| matches!(*effort, "low" | "medium" | "high" | "xhigh" | "max"))
+            .unwrap_or((id, ""));
+        let key = if id.starts_with("gpt-oss-") { id } else { key };
+        let title = if effort.is_empty() || key == id {
+            title
+        } else {
+            title.rsplit_once(" (").map_or(title, |(base, _)| base)
+        };
+        if key.is_empty() || title.is_empty() {
+            continue;
+        }
+        let index = models
+            .iter()
+            .position(|model| model["model"] == key)
+            .unwrap_or_else(|| {
+                let index = models.len();
+                models.push(
+                    json!({"model":key,"displayName":title,"isDefault":index == 0,
+                "supportedReasoningEfforts":[],"defaultReasoningEffort":effort}),
+                );
+                index
+            });
+        let model = &mut models[index];
+        if !effort.is_empty() && key != id {
+            let efforts = model["supportedReasoningEfforts"].as_array_mut().unwrap();
+            if !efforts
+                .iter()
+                .any(|choice| choice["reasoningEffort"] == effort)
+            {
+                efforts.push(json!({"reasoningEffort":effort}));
+            }
+        }
+    }
+    json!({"data":models})
+}
+
+fn read_models() -> Value {
+    executable()
+        .and_then(|exe| {
+            Command::new(exe)
+                .arg("models")
+                .stdin(Stdio::null())
+                .creation_flags(0x08000000)
+                .output()
+        })
+        .ok()
+        .filter(|result| result.status.success())
+        .map(|result| cli_models(&String::from_utf8_lossy(&result.stdout)))
+        .unwrap_or_else(|| json!({"data":[]}))
+}
+
 enum Request {
     Initialize(Value),
     New(Value, String),
@@ -124,6 +245,7 @@ struct LiveTurn {
     id: String,
     prompt: Vec<Value>,
     response: String,
+    changes: std::collections::BTreeMap<String, (String, String)>,
 }
 
 struct Adapter {
@@ -135,6 +257,7 @@ struct Adapter {
     next_id: u64,
     load_session: bool,
     resume_session: bool,
+    prompt_images: bool,
     to_agent: Vec<Value>,
     to_client: Vec<Value>,
 }
@@ -151,6 +274,49 @@ fn option_values(option: &Value) -> impl Iterator<Item = &Value> {
     entries(&option["options"]).flat_map(|entry| {
         entries(&entry["options"]).chain(entry["value"].is_string().then_some(entry))
     })
+}
+
+fn prompt_content(blocks: &[Value], allow_images: bool) -> io::Result<Vec<Value>> {
+    let mut remaining_bytes = 24 * 1024 * 1024;
+    blocks
+        .iter()
+        .map(|block| match strv(block, "type") {
+            "text" => Ok(json!({"type":"text","text":strv(block,"text")})),
+            "localImage" | "local_image" if allow_images => {
+                let path = Path::new(strv(block, "path"));
+                if !path.is_absolute() || !fs::metadata(path)?.is_file() {
+                    return Err(io::Error::other("Choose a local image file."));
+                }
+                let mut bytes = Vec::new();
+                fs::File::open(path)?
+                    .take(remaining_bytes as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > remaining_bytes {
+                    return Err(io::Error::other(
+                        "Antigravity image attachments exceed 24 MiB.",
+                    ));
+                }
+                let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    "image/png"
+                } else if bytes.starts_with(b"\xff\xd8\xff") {
+                    "image/jpeg"
+                } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+                    "image/gif"
+                } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+                    "image/webp"
+                } else {
+                    return Err(io::Error::other(
+                        "Antigravity supports PNG, JPEG, GIF and WebP attachments.",
+                    ));
+                };
+                remaining_bytes -= bytes.len();
+                Ok(json!({"type":"image","data":STANDARD.encode(bytes),"mimeType":mime}))
+            }
+            _ => Err(io::Error::other(
+                "This attachment type is unavailable in Antigravity.",
+            )),
+        })
+        .collect()
 }
 
 fn search_messages(turns: &Value, query: &str, limit: usize) -> Vec<Value> {
@@ -197,12 +363,31 @@ impl Adapter {
             next_id: 0,
             load_session: false,
             resume_session: false,
+            prompt_images: false,
             to_agent: Vec::new(),
             to_client: Vec::new(),
         }
     }
 
     fn save_session(&self, session: &str) -> io::Result<()> {
+        self.write_sessions(|disk| {
+            let mut record = self.sessions[session].clone();
+            if let Some(current) = disk.get(session) {
+                for field in ["archived", "customTitle"] {
+                    if let Some(value) = current.get(field) {
+                        record[field] = value.clone();
+                    }
+                }
+            }
+            disk.insert(session.into(), record);
+            Ok(())
+        })
+    }
+
+    fn write_sessions(
+        &self,
+        edit: impl FnOnce(&mut serde_json::Map<String, Value>) -> io::Result<()>,
+    ) -> io::Result<()> {
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -211,12 +396,28 @@ impl Adapter {
             .open(self.path.with_extension("lock"))?;
         lock.lock()?;
         let mut disk = read_sessions(&self.path)?;
-        disk.insert(session.into(), self.sessions[session].clone());
+        edit(&mut disk)?;
         let temp = self
             .path
             .with_extension(format!("{}.tmp", std::process::id()));
         fs::write(&temp, serde_json::to_vec(&disk).map_err(io::Error::other)?)?;
         fs::rename(temp, &self.path)
+    }
+
+    fn set_chat_field(&mut self, id: Value, session: &str, field: &str, value: Value) {
+        match self.write_sessions(|disk| {
+            let record = disk
+                .get_mut(session)
+                .ok_or_else(|| io::Error::other("Antigravity chat is missing."))?;
+            record[field] = value.clone();
+            Ok(())
+        }) {
+            Ok(()) => {
+                self.sessions.get_mut(session).unwrap()[field] = value;
+                self.reply(id, json!({}));
+            }
+            Err(error) => self.error(id, -32603, &error.to_string()),
+        }
     }
 
     fn send_request(&mut self, method: &str, params: Value, purpose: Request) {
@@ -242,11 +443,16 @@ impl Adapter {
 
     fn thread(&self, session: &str, include_turns: bool) -> Value {
         let stored = &self.sessions[session];
+        let title = stored["customTitle"]
+            .as_str()
+            .unwrap_or_else(|| strv(stored, "title"));
         json!({
             "id":format!("agy-{session}"),
             "cwd":stored["cwd"],
-            "name":stored["title"],
-            "preview":stored["title"],
+            "name":title,
+            "preview":title,
+            "model":self.option(session, "model").map(|option| &option["currentValue"]),
+            "reasoningEffort":self.option(session, "thought_level").map(|option| &option["currentValue"]),
             "status":{"type":if self.active.contains_key(session) {"active"} else {"idle"}},
             "turns":if include_turns { stored["turns"].clone() } else { json!([]) }
         })
@@ -301,7 +507,7 @@ impl Adapter {
                 Request::Initialize(id)),
             "initialized" | "thread/unsubscribe" if id.is_null() => {}
             "account/read" => self.reply(id, json!({"account":{"type":"antigravity"}})),
-            "account/rateLimits/read" | "thread/unsubscribe" => self.reply(id, json!({})),
+            "thread/unsubscribe" => self.reply(id, json!({})),
             "config/read" => self.reply(id, json!({"config":{}})),
             "model/list" => self.reply(id, self.catalog(session)),
             "thread/list" => {
@@ -309,21 +515,46 @@ impl Adapter {
                     for (session, record) in disk {
                         if !self.loaded.contains(&session) {
                             self.sessions.insert(session, record);
+                        } else if let Some(current) = self.sessions.get_mut(&session) {
+                            for field in ["archived", "customTitle"] {
+                                if let Some(value) = record.get(field) { current[field] = value.clone(); }
+                            }
                         }
                     }
                 }
-                let mut rows: Vec<_> = self.sessions.keys().map(|session| self.thread(session, false)).collect();
+                let archived = p["archived"] == true;
+                let mut rows: Vec<_> = self.sessions.iter().filter(|(_, record)| (record["archived"] == true) == archived)
+                    .map(|(session, _)| self.thread(session, false)).collect();
                 rows.sort_by_key(|row| strv(row, "name").to_ascii_lowercase());
-                self.reply(id, json!({"data":rows}));
+                let skip = p["cursor"].as_str().and_then(|value| value.parse::<usize>().ok()).unwrap_or(0).min(rows.len());
+                let limit = p["limit"].as_u64().unwrap_or(60).clamp(1, 100) as usize;
+                let end = rows.len().min(skip + limit);
+                self.reply(id, json!({"data":rows[skip..end],"nextCursor":(end < rows.len()).then(|| end.to_string())}));
+            }
+            "thread/name/set" if self.sessions.contains_key(session) => {
+                let name = strv(p, "name").trim();
+                if name.is_empty() || name.chars().count() > 200 {
+                    self.error(id, -32602, "Enter a chat name up to 200 characters.");
+                } else {
+                    self.set_chat_field(id, session, "customTitle", json!(name));
+                }
+            }
+            "thread/archive" | "thread/unarchive" if self.sessions.contains_key(session) => {
+                if self.active.contains_key(session) {
+                    self.error(id, -32000, "Stop the active Antigravity turn first.");
+                } else {
+                    self.set_chat_field(id, session, "archived", json!(value["method"] == "thread/archive"));
+                }
             }
             "thread/search" => {
                 let query = strv(p, "searchTerm").trim().to_lowercase();
                 let limit = p["limit"].as_u64().unwrap_or(60).clamp(1, 100) as usize;
-                let mut rows: Vec<_> = self.sessions.iter().filter_map(|(session, record)| {
+                let mut rows: Vec<_> = self.sessions.iter().filter(|(_, record)| record["archived"] != true).filter_map(|(session, record)| {
                     let matches = search_messages(&record["turns"], &query, 1);
                     let snippet = matches.first().map(|value| strv(value, "snippet"));
-                    (snippet.is_some() || strv(record, "title").to_lowercase().contains(&query))
-                        .then(|| json!({"thread":self.thread(session, false),"snippet":snippet.unwrap_or("")}))
+                    let thread = self.thread(session, false);
+                    (snippet.is_some() || strv(&thread, "name").to_lowercase().contains(&query))
+                        .then(|| json!({"thread":thread,"snippet":snippet.unwrap_or("")}))
                 }).collect();
                 rows.sort_by_key(|row| strv(&row["thread"], "name").to_lowercase());
                 rows.truncate(limit);
@@ -373,7 +604,7 @@ impl Adapter {
                 self.to_agent.push(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}));
                 self.reply(id,json!({}));
             }
-            _ if !id.is_null() => self.error(id,-32601,"This action is unavailable in the Antigravity prototype."),
+            _ if !id.is_null() => self.error(id,-32601,"This action is unavailable in Antigravity mode."),
             _ => {}
         }
     }
@@ -384,16 +615,20 @@ impl Adapter {
             return;
         }
         let blocks: Vec<_> = entries(&params["input"]).cloned().collect();
-        if blocks.is_empty() || blocks.iter().any(|block| block["type"] != "text") {
-            self.error(
-                id,
-                -32602,
-                "The Antigravity prototype accepts text prompts.",
-            );
+        if blocks.is_empty() {
+            self.error(id, -32602, "Enter a message or attach an image.");
             return;
         }
-        for (field, category) in [("model", "model"), ("effort", "thought_level")] {
-            let requested = strv(params, field);
+        for (field, category) in [
+            ("model", "model"),
+            ("effort", "thought_level"),
+            ("collaborationMode", "mode"),
+        ] {
+            let requested = if category == "mode" {
+                strv(&params[field], "mode")
+            } else {
+                strv(params, field)
+            };
             if let Some(option) = self.option(session, category).filter(|option| {
                 !requested.is_empty()
                     && option["currentValue"] != requested
@@ -411,10 +646,13 @@ impl Adapter {
                 return;
             }
         }
-        let content: Vec<_> = blocks
-            .iter()
-            .map(|block| json!({"type":"text","text":strv(block,"text")}))
-            .collect();
+        let content = match prompt_content(&blocks, self.prompt_images) {
+            Ok(content) => content,
+            Err(error) => {
+                self.error(id, -32602, &error.to_string());
+                return;
+            }
+        };
         let turn_id = format!("agy-{}-{}", std::process::id(), self.next_id + 1);
         self.active.insert(
             session.into(),
@@ -422,6 +660,7 @@ impl Adapter {
                 id: turn_id.clone(),
                 prompt: blocks.clone(),
                 response: String::new(),
+                changes: Default::default(),
             },
         );
         self.send_request(
@@ -470,6 +709,7 @@ impl Adapter {
                     let caps = &result["agentCapabilities"];
                     self.load_session = caps["loadSession"] == true;
                     self.resume_session = caps["sessionCapabilities"]["resume"].is_object();
+                    self.prompt_images = caps["promptCapabilities"]["image"] == true;
                     self.reply(id, json!({}));
                 } else {
                     self.error(
@@ -548,6 +788,18 @@ impl Adapter {
     fn update(&mut self, params: &Value) {
         let session = strv(params, "sessionId");
         let update = &params["update"];
+        if update["sessionUpdate"] == "usage_update" && self.sessions.contains_key(session) {
+            if let (Some(used), Some(size)) = (update["used"].as_u64(), update["size"].as_u64()) {
+                if size > 0 {
+                    self.event(
+                        "thread/tokenUsage/updated",
+                        json!({"threadId":format!("agy-{session}"),
+                        "tokenUsage":{"last":{"totalTokens":used},"modelContextWindow":size}}),
+                    );
+                }
+            }
+            return;
+        }
         if update["sessionUpdate"] == "config_option_update" {
             self.config(session, update);
             let catalog = self.catalog(session);
@@ -582,6 +834,46 @@ impl Adapter {
                     return;
                 }
                 let done = matches!(strv(update, "status"), "completed" | "failed");
+                let mut changed = false;
+                if update["status"] == "completed" {
+                    for item in entries(&update["content"]).filter(|item| item["type"] == "diff") {
+                        let path = strv(item, "path");
+                        if path.is_empty() || path.len() > 1024 || path.contains(['\r', '\n']) {
+                            continue;
+                        }
+                        if !turn.changes.contains_key(path) && turn.changes.len() >= 20 {
+                            continue;
+                        }
+                        let excerpt = |key| strv(item, key).chars().take(2048).collect::<String>();
+                        turn.changes
+                            .entry(path.into())
+                            .and_modify(|(_, after)| *after = excerpt("newText"))
+                            .or_insert_with(|| (excerpt("oldText"), excerpt("newText")));
+                        changed = true;
+                    }
+                }
+                let diff = changed.then(|| {
+                    turn.changes
+                        .iter()
+                        .map(|(path, (before, after))| {
+                            let mut text = format!("--- {path}\n+++ {path}\n");
+                            for line in before.lines() {
+                                text.push_str(&format!("-{line}\n"));
+                            }
+                            for line in after.lines() {
+                                text.push_str(&format!("+{line}\n"));
+                            }
+                            text
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                if let Some(diff) = diff {
+                    self.event(
+                        "turn/diff/updated",
+                        json!({"threadId":thread,"turnId":turn_id,"diff":diff}),
+                    );
+                }
                 self.event(if done {"item/completed"} else {"item/started"},
                     json!({"threadId":thread,"turnId":turn_id,
                         "item":{"id":id,"type":"mcpToolCall","tool":strv(update,"title"),"status":strv(update,"status")}}));
@@ -679,6 +971,26 @@ fn prototype_streams_changes_model_cancels_and_reopens_a_chat() {
         .to_client
         .iter()
         .any(|event| event["method"] == "item/agentMessage/delta"));
+    adapter.agent(
+        json!({"method":"session/update","params":{"sessionId":"demo",
+            "update":{"sessionUpdate":"usage_update","used":500,"size":2000}
+        }}),
+    );
+    assert_eq!(
+        adapter.to_client.last().unwrap()["params"]["tokenUsage"]["last"]["totalTokens"],
+        500
+    );
+    adapter.agent(
+        json!({"method":"session/update","params":{"sessionId":"demo",
+            "update":{"sessionUpdate":"tool_call_update","toolCallId":"change","status":"completed",
+                "content":[{"type":"diff","path":"notes.txt","oldText":"before","newText":"after"}]}
+        }}),
+    );
+    assert!(adapter
+        .to_client
+        .iter()
+        .any(|event| event["method"] == "turn/diff/updated"
+            && strv(&event["params"], "diff").contains("-before\n+after")));
     adapter.client(json!({"id":4,"method":"turn/interrupt","params":{"threadId":"agy-demo"}}));
     assert_eq!(adapter.to_agent.last().unwrap()["method"], "session/cancel");
     adapter.agent(json!({"id":4,"result":{"stopReason":"cancelled"}}));
@@ -697,4 +1009,50 @@ fn prototype_streams_changes_model_cancels_and_reopens_a_chat() {
         reopen.to_client.last().unwrap()["result"]["thread"]["id"],
         "agy-demo"
     );
+    reopen.client(json!({"id":6,"method":"thread/name/set","params":{"threadId":"agy-demo","name":"Renamed"}}));
+    reopen.client(json!({"id":7,"method":"thread/archive","params":{"threadId":"agy-demo"}}));
+    reopen.client(json!({"id":8,"method":"thread/list"}));
+    assert_eq!(
+        reopen.to_client.last().unwrap()["result"]["data"],
+        json!([])
+    );
+    reopen.client(json!({"id":9,"method":"thread/list","params":{"archived":true}}));
+    assert_eq!(
+        reopen.to_client.last().unwrap()["result"]["data"][0]["name"],
+        "Renamed"
+    );
+    reopen.client(json!({"id":10,"method":"thread/unarchive","params":{"threadId":"agy-demo"}}));
+    reopen.client(json!({"id":11,"method":"thread/list"}));
+    assert_eq!(
+        reopen.to_client.last().unwrap()["result"]["data"][0]["name"],
+        "Renamed"
+    );
+}
+
+#[test]
+#[cfg(test)]
+fn cli_catalog_groups_efforts_and_images_use_acp_content() {
+    let catalog = cli_models(
+        "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
+        gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n\
+        gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n",
+    );
+    assert_eq!(catalog["data"][0]["model"], "gemini-4-hydrogen");
+    assert_eq!(
+        catalog["data"][0]["supportedReasoningEfforts"][1]["reasoningEffort"],
+        "xhigh"
+    );
+    assert_eq!(catalog["data"][1]["model"], "gpt-oss-120b-medium");
+
+    let path =
+        std::env::temp_dir().join(format!("codex-lite-acp-image-{}.png", std::process::id()));
+    let bytes = b"\x89PNG\r\n\x1a\n";
+    fs::write(&path, bytes).unwrap();
+    let input = [json!({"type":"localImage","path":path})];
+    assert!(prompt_content(&input, false).is_err());
+    let result = prompt_content(&input, true).unwrap();
+    assert_eq!(result[0]["type"], "image");
+    assert_eq!(result[0]["mimeType"], "image/png");
+    assert_eq!(result[0]["data"], STANDARD.encode(bytes));
+    fs::remove_file(path).unwrap();
 }

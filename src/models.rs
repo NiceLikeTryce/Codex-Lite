@@ -62,8 +62,8 @@ impl Choice {
     pub fn new_chat() -> Self {
         let prefs = theme::current().general;
         Self {
-            model: prefs.model,
-            effort: prefs.effort,
+            model: prefs.selected_model().to_owned(),
+            effort: prefs.selected_effort().to_owned(),
         }
     }
     pub fn from_thread(thread: &Value) -> Self {
@@ -277,6 +277,9 @@ impl App {
         };
         if text(button) != label {
             set(button, &label);
+            if self.server.antigravity {
+                unsafe { PostMessageW(self.w, REFRESH_LIMITS, 0, 0); }
+            }
         }
         unsafe {
             self.place_model_controls();
@@ -290,7 +293,7 @@ impl App {
             self.catalog
                 .iter()
                 .enumerate()
-                .filter(|(_, model)| settings.visibility.visible(&model.key, &settings.model))
+                .filter(|(_, model)| settings.visibility.visible(&model.key, settings.selected_model()))
                 .map(|(index, _)| index)
                 .collect::<Vec<_>>()
         });

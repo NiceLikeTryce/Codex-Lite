@@ -221,6 +221,9 @@ pub unsafe fn open(owner: H, font: HFONT) {
         appearance::install_hover(button);
         button
     });
+    if crate::antigravity::requested() {
+        EnableWindow(buttons[4], 0);
+    }
     PANEL.replace(Some(Panel {
         host,
         address,
@@ -412,6 +415,7 @@ pub unsafe fn command(id: usize) {
                 );
             }
         }
+        SHARE if crate::antigravity::requested() => {}
         SHARE if shared().is_some() => unshare(),
         SHARE => {
             let origin = web

@@ -115,7 +115,7 @@ impl App {
         let rows = [
             "Files",
             "Folder",
-            "Codex chats",
+            if self.server.antigravity { "Antigravity chats" } else { "Codex chats" },
             "ChatGPT conversation link",
             "Pages",
             "Sites",
@@ -135,7 +135,7 @@ impl App {
             chatmenu::themed_popup(self.w, self.btn(PLUS), TPM_BOTTOMALIGN, |menu| {
                 let queued = self.queued_count();
                 if self.can_follow_up() {
-                    let action = if theme::workflow(|settings| settings.steer_followups) {
+                    let action = if !self.server.antigravity && theme::workflow(|settings| settings.steer_followups) {
                         "Send follow-up to this turn"
                     } else {
                         "Queue follow-up for next turn"
@@ -160,6 +160,9 @@ impl App {
                 }
                 for (index, label) in rows.into_iter().enumerate() {
                     let id = index + 1;
+                    if self.server.antigravity && matches!(id, 4..=9 | 11 | 13) {
+                        continue;
+                    }
                     if matches!(id, 5 | 11 | 15) {
                         chatmenu::add_row(menu, 2200 + id, "", "", true, 0);
                     }

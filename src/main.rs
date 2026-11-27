@@ -594,6 +594,10 @@ fn weekly_window(v: &Value) -> Option<&Value> {
     let bucket = v["rateLimitsByLimitId"].get("codex").or_else(|| {
         (fallback["limitId"].as_str().unwrap_or("codex") == "codex").then_some(fallback)
     })?;
+    weekly_bucket_window(bucket)
+}
+
+fn weekly_bucket_window(bucket: &Value) -> Option<&Value> {
     ["primary", "secondary"]
         .into_iter()
         .map(|k| &bucket[k])
@@ -1189,13 +1193,34 @@ impl App {
         }
     }
     fn show_limits(&mut self, v: &Value) {
-        let reset = weekly_window(v).and_then(|w| w["resetsAt"].as_i64());
-        let remaining = weekly_remaining(v);
-        if remaining.is_none() && self.weekly_meter == (Some(100), None) {
+        let (remaining, reset, label) = if self.server.antigravity {
+            let model = self.effective_model().map(|model| model.key.as_str())
+                .or_else(|| [self.choice.model.as_str(), self.inherited.model.as_str()]
+                    .into_iter().find(|model| !model.is_empty())).unwrap_or("");
+            let group = antigravity_account::model_group(model).unwrap_or("gemini");
+            let bucket = &v["rateLimitsByLimitId"][group];
+            let window = weekly_bucket_window(bucket);
+            let remaining = window.and_then(|w| w["usedPercent"].as_i64())
+                .map(|used| 100 - used.clamp(0, 100));
+            let reset = window.and_then(|w| w["resetsAt"].as_i64());
+            let label = bucket["limitName"].as_str().map_or_else(
+                || "Antigravity weekly usage".to_owned(),
+                |name| format!("{name} weekly usage"));
+            (remaining, reset, label)
+        } else {
+            (weekly_remaining(v), weekly_window(v).and_then(|w| w["resetsAt"].as_i64()),
+                "Weekly usage".to_owned())
+        };
+        if !self.server.antigravity && remaining.is_none() && self.weekly_meter == (Some(100), None) {
             return;
         }
         self.weekly_meter = (remaining, reset);
-        self.usage_tip.update(&footer::reset_text(reset));
+        let detail = if self.server.antigravity && v["signInRequired"] == true {
+            "Sign in to Antigravity under Settings → Connections.".into()
+        } else {
+            footer::limit_reset_text(reset, &label)
+        };
+        self.usage_tip.update(&detail);
         self.update_countdown();
     }
     fn reset_usage_meter(&mut self) {
@@ -3691,6 +3716,9 @@ impl App {
             self.question_panel.clear_live(Some(thread));
         }
         let completed = method == "turn/completed" && strv(&p["turn"], "status") == "completed";
+        if completed && self.server.antigravity && theme::current().auto_usage {
+            self.refresh_limits();
+        }
         if completed
             && !thread.is_empty()
             && !strv(&p["turn"], "id").is_empty()
@@ -4004,7 +4032,13 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
         antigravity_account::DISCONNECT => APP.with(|slot| {
             slot.try_borrow_mut()
                 .ok()
-                .and_then(|mut slot| slot.as_mut().map(|app| app.server.disconnect_antigravity().is_ok()))
+                .and_then(|mut slot| slot.as_mut().map(|app| {
+                    if app.server.disconnect_antigravity().is_err() {
+                        return false;
+                    }
+                    app.show_limits(&json!({"signInRequired":true}));
+                    true
+                }))
                 .unwrap_or(false) as isize
         }),
         instance::ACTIVATE => {
@@ -5588,6 +5622,33 @@ mod tests {
             assert!(text(app.usage).starts_with("100%"));
             app.show_limits(&json!({"rateLimits":{"primary":{"windowDurationMins":10080,"usedPercent":3}}}));
             assert!(text(app.usage).starts_with("97%"));
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn antigravity_footer_uses_the_selected_models_weekly_quota() {
+        unsafe {
+            let window = make_resume_test_window();
+            let mut server = Server::launch(0).unwrap();
+            server.antigravity = true;
+            let mut app = App::new(window, server);
+            let quotas = json!({"rateLimitsByLimitId": {
+                "gemini":{"limitName":"Gemini Models","secondary":{"windowDurationMins":10080,"usedPercent":11,"resetsAt":1800000000}},
+                "claude-gpt":{"limitName":"Claude and GPT models",
+                    "primary":{"windowDurationMins":300,"usedPercent":8},
+                    "secondary":{"windowDurationMins":10080,"usedPercent":24}}
+            }});
+            app.choice.model = "gemini-4-hydrogen".into();
+            app.show_limits(&quotas);
+            assert!(text(app.usage).starts_with("89% weekly remaining"));
+            assert!(app.usage_tip.message().starts_with("Gemini Models weekly usage resets"));
+            app.choice.model = "claude-sonnet-4-6".into();
+            app.show_limits(&quotas);
+            assert_eq!(text(app.usage), "76% weekly remaining");
+            assert_eq!(app.usage_tip.message(), "Claude and GPT models weekly usage reset time unavailable");
+            app.show_limits(&Value::Null);
+            assert_eq!(text(app.usage), "Weekly usage unavailable");
             DestroyWindow(window);
         }
     }

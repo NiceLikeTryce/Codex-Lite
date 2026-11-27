@@ -50,14 +50,18 @@ pub fn date(seconds: i64) -> Option<String> {
 }
 
 pub fn reset_text(seconds: Option<i64>) -> String {
+    limit_reset_text(seconds, "Weekly usage")
+}
+
+pub fn limit_reset_text(seconds: Option<i64>, label: &str) -> String {
     let Some(local) = seconds.and_then(local_time) else {
-        return "Weekly reset time unavailable".to_owned();
+        return format!("{label} reset time unavailable");
     };
     let months = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     format!(
-        "Weekly usage resets {} {}, {} at {}:{:02} {} (local time)",
+        "{label} resets {} {}, {} at {}:{:02} {} (local time)",
         months[local.wMonth as usize - 1],
         local.wDay,
         local.wYear,

@@ -1123,7 +1123,9 @@ impl App {
 
                 let copies = CreatePopupMenu();
                 if copies != 0 {
-                    add(copies, 3, "Chat link", "↗", false);
+                    if !self.server.antigravity {
+                        add(copies, 3, "Chat link", "↗", false);
+                    }
                     add(copies, 4, "Working directory", "▱", false);
                     add(copies, 5, "Conversation as Markdown", "≡", false);
                     add_row(menu, 2012, "Copy", "□", false, copies);
@@ -1132,15 +1134,17 @@ impl App {
                 if !self.server.antigravity {
                     add(menu, 6, "Branch chat", "⑂", inactive);
                     add(menu, 14, "Branch from an earlier turn", "⑂", inactive);
+                    add(menu, 11, "Codex scheduled tasks…", "◷", false);
+                    add(menu, 13, "Lite Windows schedule…", "◷", false);
+                    add(menu, 12, "Move to project…", "▱", false);
                 }
-                add(menu, 11, "Codex scheduled tasks…", "◷", false);
-                add(menu, 13, "Lite Windows schedule…", "◷", false);
-                add(menu, 12, "Move to project…", "▱", false);
                 add(menu, 7, "Open in new window", "↗", inactive);
-                add(menu, 8, "Full menu in Codex…", "⋯", false);
                 add(menu, 2011, "", "", true);
                 add(menu, 9, "Archive chat…", "▣", inactive);
-                add(menu, 10, "Delete chat…", "×", inactive);
+                if !self.server.antigravity {
+                    add(menu, 8, "Full menu in Codex…", "⋯", false);
+                    add(menu, 10, "Delete chat…", "×", inactive);
+                }
             }
         });
         let id = selected as i32;
@@ -1188,10 +1192,11 @@ impl App {
             15 => self.open_antigravity_window(false),
             7 => {
                 if let Err(e) = std::env::current_exe().and_then(|p| {
-                    std::process::Command::new(p)
-                        .arg("--thread")
-                        .arg(&self.selected)
-                        .spawn()
+                    let mut command = std::process::Command::new(p);
+                    if self.server.antigravity {
+                        command.arg("--antigravity");
+                    }
+                    command.arg("--thread").arg(&self.selected).spawn()
                 }) {
                     self.info(&e.to_string())
                 }

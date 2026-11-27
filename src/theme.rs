@@ -191,8 +191,10 @@ impl FontFamily {
 #[derive(Clone, PartialEq, Debug)]
 pub struct GeneralSettings {
     pub model: String,
+    pub antigravity_model: String,
     pub visibility: models::Visibility,
     pub effort: String,
+    pub antigravity_effort: String,
     pub hidden_efforts: std::collections::BTreeSet<String>,
     pub content_font: u32,
     pub content_face: FontFamily,
@@ -203,8 +205,10 @@ impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
             model: "gpt-6.2-sol".into(),
+            antigravity_model: String::new(),
             visibility: models::Visibility::default(),
             effort: "high".into(),
+            antigravity_effort: String::new(),
             hidden_efforts: Default::default(),
             content_font: 15,
             content_face: FontFamily::default(),
@@ -214,6 +218,14 @@ impl Default for GeneralSettings {
     }
 }
 impl GeneralSettings {
+    pub fn selected_model(&self) -> &str {
+        if crate::antigravity::requested() { &self.antigravity_model } else { &self.model }
+    }
+
+    pub fn selected_effort(&self) -> &str {
+        if crate::antigravity::requested() { &self.antigravity_effort } else { &self.effort }
+    }
+
     fn read(value: &Value) -> Self {
         let defaults = Self::default();
         let size = |key: &str, default| {
@@ -228,10 +240,12 @@ impl GeneralSettings {
                 .unwrap_or(&defaults.model)
                 .to_owned(),
             visibility: models::Visibility::read(&value["modelVisibility"]),
+            antigravity_model: strv(value, "antigravityModel").to_owned(),
             effort: value["effort"]
                 .as_str()
                 .unwrap_or(&defaults.effort)
                 .to_owned(),
+            antigravity_effort: strv(value, "antigravityEffort").to_owned(),
             hidden_efforts: entries(&value["hiddenEfforts"])
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
@@ -674,7 +688,9 @@ impl Settings {
             &tmp,
             serde_json::to_vec_pretty(
                 &json!({"preset":PRESETS[self.preset],"deepColors":self.deep_colors,"deepWallpaper":self.deep_wall,"colors":self.colors,"scrollbarColors":self.scrollbar_colors,"wallpaper":self.image,"placement":PLACEMENTS[self.placement],"blur":self.blur,"transparency":self.transparency,"showBackground":self.background,"autoUsage":self.auto_usage,
-                    "general": {"model":self.general.model,"effort":self.general.effort,"modelVisibility":self.general.visibility.stored(),
+                    "general": {"model":self.general.model,"effort":self.general.effort,
+                        "antigravityModel":self.general.antigravity_model,"antigravityEffort":self.general.antigravity_effort,
+                        "modelVisibility":self.general.visibility.stored(),
                         "hiddenEfforts":self.general.hidden_efforts,
                     "contentFont":self.general.content_font,"contentFontFamily":self.general.content_face.name(),"codeFont":self.general.code_font,
                     "notifications":self.general.notifications.key()},
