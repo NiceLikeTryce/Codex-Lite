@@ -3374,8 +3374,9 @@ impl App {
                 self.sync_pickers();
             }
             Pending::Models => {
-                self.catalog
-                    .extend(entries(&v["data"]).filter_map(Model::parse));
+                if !self.server.antigravity || self.catalog.is_empty() {
+                    models::extend_catalog(&mut self.catalog, &v["data"]);
+                }
                 models::rank_catalog(&mut self.catalog);
                 if let Some(next) = v["nextCursor"].as_str() {
                     self.req(
@@ -3392,8 +3393,7 @@ impl App {
                 self.sync_pickers();
             }
             Pending::AgentModels(chat) if chat == self.selected => {
-                self.catalog = entries(&v["data"]).filter_map(Model::parse).collect();
-                self.sync_pickers();
+                self.update_antigravity_models(&v["data"]);
             }
             Pending::AgentModels(_) => {}
             Pending::SidebarProjects => {
@@ -3649,6 +3649,15 @@ impl App {
         self.rebuild_list();
     }
 
+    fn update_antigravity_models(&mut self, data: &Value) {
+        let mut catalog = Vec::new();
+        models::extend_catalog(&mut catalog, data);
+        if !catalog.is_empty() {
+            self.catalog = catalog;
+            self.sync_pickers();
+        }
+    }
+
     fn event(&mut self, m: Value) {
         if m["method"].is_null() {
             if let Some(id) = m["id"].as_u64() {
@@ -3660,8 +3669,7 @@ impl App {
         let p = &m["params"];
         if self.server.antigravity && method == "antigravity/models" {
             if p["threadId"] == self.selected {
-                self.catalog = entries(&p["data"]).filter_map(Model::parse).collect();
-                self.sync_pickers();
+                self.update_antigravity_models(&p["data"]);
             }
             return;
         }

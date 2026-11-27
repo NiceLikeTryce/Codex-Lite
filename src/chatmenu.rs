@@ -14,6 +14,7 @@ use windows_sys::Win32::{
 
 const MENU_DATA: usize = 0x434d0000;
 const MENU_SUBCLASS: usize = 154;
+const CLIPPED_MENU_REGION: usize = 1 << (usize::BITS - 1);
 const MENU_BORDER_COLOR: u32 = 34; // DWMWA_BORDER_COLOR
 const NO_BORDER: u32 = 0xfffffffe; // DWMWA_COLOR_NONE
 const DEFAULT_BORDER: u32 = 0xffffffff; // DWMWA_COLOR_DEFAULT
@@ -287,14 +288,39 @@ unsafe fn menu_region(window: H, width: i32, height: i32) -> HRGN {
     CreateRoundRectRgn(0, 0, width, height, diameter, diameter)
 }
 
-unsafe fn paint_menu_edges(window: H, dc: HDC) -> bool {
+unsafe fn menu_client_bounds(window: H) -> Option<(RECT, RECT)> {
     let mut bounds: RECT = zeroed();
     let mut client: RECT = zeroed();
     if GetWindowRect(window, &mut bounds) == 0 || GetClientRect(window, &mut client) == 0 {
-        return false;
+        return None;
     }
     MapWindowPoints(window, 0, (&mut client as *mut RECT).cast(), 2);
     OffsetRect(&mut client, -bounds.left, -bounds.top);
+    Some((bounds, client))
+}
+
+unsafe fn menu_clip_region(window: H, width: i32, height: i32) -> HRGN {
+    // The native cascade draws a shadow inside the trailing client edges.
+    // Clip that strip and the system frame while preserving the row content.
+    let Some((bounds, client)) = menu_client_bounds(window) else {
+        return menu_region(window, width, height);
+    };
+    let left = client.left.max(0);
+    let top = client.top.max(0);
+    let shadow = popup::px(window, 3);
+    let right = width - (bounds.right - bounds.left - client.right).max(0) - shadow;
+    let bottom = height - (bounds.bottom - bounds.top - client.bottom).max(0) - shadow;
+    if right <= left || bottom <= top {
+        return menu_region(window, width, height);
+    }
+    let diameter = popup::px(window, 20).min(right - left).min(bottom - top);
+    CreateRoundRectRgn(left, top, right + 1, bottom + 1, diameter, diameter)
+}
+
+unsafe fn paint_menu_edges(window: H, dc: HDC) -> bool {
+    let Some((bounds, client)) = menu_client_bounds(window) else {
+        return false;
+    };
     let saved = SaveDC(dc);
     if saved == 0 {
         return false;
@@ -348,7 +374,7 @@ unsafe extern "system" fn menu_window_proc(
                 align_upward_submenu(window, position);
             }
             if position.flags & SWP_NOSIZE == 0 {
-                shape_menu(window, id, previous_size, position.cx, position.cy);
+                shape_menu(window, id, previous_size, position.cx, position.cy, false);
             } else if position.flags & SWP_SHOWWINDOW != 0 {
                 let mut bounds: RECT = zeroed();
                 if GetWindowRect(window, &mut bounds) != 0 {
@@ -358,11 +384,35 @@ unsafe extern "system" fn menu_window_proc(
                         previous_size,
                         bounds.right - bounds.left,
                         bounds.bottom - bounds.top,
+                        false,
                     );
                 }
             }
         }
-        WM_WINDOWPOSCHANGED | WM_PAINT if GetPropW(window, STAGED_MENU) == 1 => {
+        WM_WINDOWPOSCHANGED if l != 0 => {
+            let flags = (*(l as *const WINDOWPOS)).flags;
+            let result = DefSubclassProc(window, message, w, l);
+            if GetPropW(window, STAGED_MENU) == 1 {
+                reveal_menu(window);
+            } else if (flags & SWP_SHOWWINDOW != 0 || flags & SWP_NOSIZE == 0)
+                && IsWindowVisible(window) != 0
+                && window_menu(window).is_some_and(|menu| !is_primary_menu(menu))
+            {
+                let mut bounds: RECT = zeroed();
+                if GetWindowRect(window, &mut bounds) != 0 {
+                    shape_menu(
+                        window,
+                        id,
+                        previous_size,
+                        bounds.right - bounds.left,
+                        bounds.bottom - bounds.top,
+                        true,
+                    );
+                }
+            }
+            return result;
+        }
+        WM_PAINT if GetPropW(window, STAGED_MENU) == 1 => {
             let result = DefSubclassProc(window, message, w, l);
             reveal_menu(window);
             return result;
@@ -392,15 +442,24 @@ unsafe extern "system" fn menu_window_proc(
     DefSubclassProc(window, message, w, l)
 }
 
-unsafe fn shape_menu(window: H, id: usize, previous_size: usize, width: i32, height: i32) {
+unsafe fn shape_menu(
+    window: H, id: usize, previous_size: usize, width: i32, height: i32, clip_frame: bool,
+) {
     if width <= 0 || height <= 0 {
         return;
     }
-    let size = ((width as usize) << 16) | height as usize;
+    let mut size = ((width as usize) << 16) | height as usize;
+    if clip_frame {
+        size |= CLIPPED_MENU_REGION;
+    }
     if size == previous_size {
         return;
     }
-    let region = menu_region(window, width, height);
+    let region = if clip_frame {
+        menu_clip_region(window, width, height)
+    } else {
+        menu_region(window, width, height)
+    };
     if region == 0 {
         return;
     }
@@ -520,6 +579,17 @@ fn reasoning_submenu_uses_native_cascade_and_opens_upward() {
             && PtInRegion(region, bounds.left, bounds.top) == 0
             && PtInRegion(region, bounds.right - 1, bounds.bottom - 1) == 0
             && PtInRegion(region, bounds.right / 2, bounds.bottom / 2) != 0;
+        if cascade {
+            let clips_frame = menu_client_bounds(window).is_some_and(|(_, client)| {
+                let shadow = popup::px(window, 3);
+                [client.left, client.top, client.right - shadow, client.bottom - shadow]
+                    == [bounds.left, bounds.top, bounds.right, bounds.bottom]
+            });
+            DeleteObject(region);
+            return valid && clips_frame
+                && GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED as isize == 0
+                && GetPropW(window, STAGED_MENU) == 0;
+        }
         let mut window_bounds: RECT = zeroed();
         GetWindowRect(window, &mut window_bounds);
         let width = window_bounds.right - window_bounds.left;
@@ -546,13 +616,7 @@ fn reasoning_submenu_uses_native_cascade_and_opens_upward() {
         DeleteDC(dc);
         ReleaseDC(0, screen);
         DeleteObject(region);
-        let drawable = if cascade {
-            GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED as isize == 0
-                && GetPropW(window, STAGED_MENU) == 0
-        } else {
-            revealed || GetPropW(window, STAGED_MENU) == 0
-        };
-        valid && flat_edges && drawable
+        valid && flat_edges && (revealed || GetPropW(window, STAGED_MENU) == 0)
     }
     unsafe extern "system" fn poll(owner: H, _: u32, _: usize, _: u32) {
         PROBE.with(|probe| {

@@ -475,7 +475,7 @@ impl Adapter {
 
     fn catalog(&self, session: &str) -> Value {
         let Some(model) = self.option(session, "model") else {
-            return json!({"data":[{"model":"antigravity","displayName":"Antigravity CLI default","isDefault":true}]});
+            return json!({"data":[]});
         };
         let effort = self
             .option(session, "thought_level")

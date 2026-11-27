@@ -159,6 +159,24 @@ impl Model {
     }
 }
 
+pub(super) fn extend_catalog(models: &mut Vec<Model>, data: &Value) {
+    for model in entries(data).filter_map(Model::parse) {
+        if !models.iter().any(|current| current.key == model.key) {
+            models.push(model);
+        }
+    }
+}
+
+#[test]
+fn catalog_keeps_one_row_for_each_model_key() {
+    let mut models = Vec::new();
+    extend_catalog(&mut models, &json!([{"model":"gemini-4-hydrogen","displayName":"Gemini 4 Hydrogen"}]));
+    extend_catalog(&mut models, &json!([{"model":"gemini-4-hydrogen"}, {"model":"gemini-3.8-flash"}]));
+    assert_eq!(models.iter().map(|model| model.key.as_str()).collect::<Vec<_>>(),
+        ["gemini-4-hydrogen", "gemini-3.8-flash"]);
+    assert_eq!(models[0].name, "Gemini 4 Hydrogen");
+}
+
 #[test]
 fn picker_ranks_only_supported_efforts_highest_first() {
     let supported = ["low", "xhigh", "minimal", "future", "ultra", "high", "none", "max"];
@@ -359,19 +377,32 @@ impl App {
                         0,
                     );
                 }
+                let active_key = self.effective_model().map(|model| model.key.as_str());
+                let primary = |model: &Model| {
+                    model.key.starts_with("gemini-") || active_key == Some(model.key.as_str())
+                };
+                let more_models = if self.server.antigravity
+                    && available.iter().any(|&index| !primary(&self.catalog[index]))
+                {
+                    CreatePopupMenu()
+                } else {
+                    0
+                };
                 for (i, &index) in available.iter().enumerate() {
                     let model = &self.catalog[index];
-                    let active = self
-                        .effective_model()
-                        .is_some_and(|current| current.key == model.key);
+                    let active = active_key == Some(model.key.as_str());
+                    let destination = if more_models != 0 && !primary(model) { more_models } else { menu };
                     chatmenu::add_row(
-                        menu,
+                        destination,
                         i + 1,
                         &model.name,
                         if active { "✓" } else { "" },
                         false,
                         0,
                     );
+                }
+                if more_models != 0 {
+                    chatmenu::add_row(menu, 0, "More models", "", false, more_models);
                 }
             },
         );
