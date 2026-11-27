@@ -14,6 +14,7 @@ pub struct Field<'a> {
     pub value: String,
     pub choices: &'a [&'a str],
     pub multiline: bool,
+    pub password: bool,
 }
 impl<'a> Field<'a> {
     pub fn text(label: &'a str, value: &str) -> Self {
@@ -22,6 +23,7 @@ impl<'a> Field<'a> {
             value: value.into(),
             choices: &[],
             multiline: false,
+            password: false,
         }
     }
 }
@@ -131,6 +133,8 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
                         | ES_CENTER as u32
                         | if field.multiline {
                             WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
+                        } else if field.password {
+                            (ES_AUTOHSCROLL | ES_PASSWORD) as u32
                         } else {
                             ES_AUTOHSCROLL as u32
                         },

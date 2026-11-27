@@ -25,6 +25,205 @@ const WORKFLOW: i32 = 2248;
 const CONNECTIONS: i32 = 2266;
 const ANTIGRAVITY: i32 = 2341;
 const ANTIGRAVITY_SIGN_IN: i32 = 2342;
+const DEFAULT_HARNESS: i32 = 2343;
+const ANTIGRAVITY_GET_CODE: i32 = 2344;
+const ANTIGRAVITY_ENTER_CODE: i32 = 2345;
+const ANTIGRAVITY_STATUS: i32 = 2346;
+const ANTIGRAVITY_USAGE: i32 = 2347;
+const ANTIGRAVITY_REFRESH: i32 = 2348;
+const ANTIGRAVITY_OPEN_USAGE: i32 = 2349;
+const ANTIGRAVITY_TIMER: usize = 0x4147;
+const ANTIGRAVITY_ACCOUNT: &str = "CodexLiteAntigravityAccount";
+
+#[derive(Default)]
+struct AntigravityAccount {
+    login: Option<antigravity_account::Login>,
+    url: Option<String>,
+    sent_code: bool,
+    signed_in: bool,
+    usage: Option<std::sync::mpsc::Receiver<antigravity_account::Usage>>,
+    logout: Option<std::process::Child>,
+}
+
+unsafe fn antigravity_state(h: H) -> *mut AntigravityAccount {
+    GetPropW(h, wide(ANTIGRAVITY_ACCOUNT).as_ptr()) as *mut AntigravityAccount
+}
+
+unsafe fn refresh_antigravity(h: H) {
+    let Some(account) = antigravity_state(h).as_mut() else {
+        return;
+    };
+    if account.usage.is_none() && account.logout.is_none() {
+        account.usage = Some(antigravity_account::check_usage());
+        set(GetDlgItem(h, ANTIGRAVITY_USAGE), "Loading Antigravity quotas…");
+        if account.login.is_none() {
+            EnableWindow(GetDlgItem(h, ANTIGRAVITY_SIGN_IN), 0);
+            EnableWindow(GetDlgItem(h, ANTIGRAVITY_GET_CODE), 0);
+        }
+        SetTimer(h, ANTIGRAVITY_TIMER, 150, None);
+    }
+}
+
+unsafe fn poll_antigravity(h: H) {
+    use antigravity_account::Usage;
+    use std::sync::mpsc::TryRecvError;
+
+    let Some(account) = antigravity_state(h).as_mut() else {
+        return;
+    };
+    let mut launch = None;
+    let mut refresh = false;
+    let mut message = None;
+    if let Some(login) = account.login.as_mut() {
+        if let Some(url) = login.url() {
+            account.url = Some(url.clone());
+            launch = Some(url);
+            message = Some("Finish signing in with Google, then select Enter code.");
+        }
+        if let Some(success) = login.finished() {
+            launch = None;
+            account.login = None;
+            account.url = None;
+            account.sent_code = false;
+            if success {
+                account.signed_in = true;
+                account.usage = None;
+                refresh = true;
+                message = Some("Connected to Antigravity. Open an Antigravity window to start chatting.");
+            } else {
+                message = Some("Sign-in failed or expired. Select Get code to try again.");
+            }
+        }
+    }
+    if let Some(process) = account.logout.as_mut() {
+        if !matches!(process.try_wait(), Ok(None)) {
+            account.logout = None;
+            refresh = true;
+            message = Some("Checking Antigravity sign-in…");
+        }
+    }
+    if let Some(usage) = account.usage.as_ref() {
+        match usage.try_recv() {
+            Ok(usage) => {
+                match &usage {
+                    Usage::Quotas(_) => account.signed_in = true,
+                    Usage::SignedOut => account.signed_in = false,
+                    Usage::Unavailable(_) => {}
+                }
+                set(GetDlgItem(h, ANTIGRAVITY_USAGE), usage.message());
+                account.usage = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                account.usage = None;
+                set(GetDlgItem(h, ANTIGRAVITY_USAGE), "Antigravity quotas are unavailable. Try refreshing.");
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+    let pending = account.login.is_some() || account.logout.is_some();
+    let ready = account.url.is_some() && !account.sent_code;
+    let checking = account.usage.is_some() && account.login.is_none();
+    let label = if account.signed_in { "Sign out of Antigravity" } else { "Sign in to Antigravity" };
+    let button = GetDlgItem(h, ANTIGRAVITY_SIGN_IN);
+    if text(button) != label {
+        set(button, label);
+    }
+    EnableWindow(button, (!pending && !checking) as i32);
+    EnableWindow(
+        GetDlgItem(h, ANTIGRAVITY_GET_CODE),
+        (!account.signed_in && !account.sent_code && !checking && account.logout.is_none()) as i32,
+    );
+    EnableWindow(GetDlgItem(h, ANTIGRAVITY_ENTER_CODE), ready as i32);
+    if !pending && account.usage.is_none() {
+        KillTimer(h, ANTIGRAVITY_TIMER);
+    }
+    if let Some(label) = message {
+        set(GetDlgItem(h, ANTIGRAVITY_STATUS), label);
+    }
+    if let Some(url) = launch {
+        open_antigravity_url(h, &url);
+    }
+    if refresh {
+        refresh_antigravity(h);
+    }
+}
+
+unsafe fn open_antigravity_url(h: H, url: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let launched = ShellExecuteW(h, wide("open").as_ptr(), wide(url).as_ptr(),
+        std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    if launched <= 32 {
+        set(GetDlgItem(h, ANTIGRAVITY_STATUS), "Could not open your browser. Select Get code to retry.");
+    }
+}
+
+unsafe fn antigravity_command(h: H, id: i32) {
+    let account = antigravity_state(h);
+    let Some(state) = account.as_mut() else {
+        return;
+    };
+    let result = match id {
+        ANTIGRAVITY_REFRESH => {
+            refresh_antigravity(h);
+            return;
+        }
+        ANTIGRAVITY_OPEN_USAGE => antigravity_account::open_usage().map(|_| ()),
+        ANTIGRAVITY_SIGN_IN if state.signed_in => {
+            antigravity_account::sign_out().map(|process| {
+                state.logout = Some(process);
+                state.usage = None;
+                set(GetDlgItem(h, ANTIGRAVITY_STATUS), "Finish signing out in the Antigravity window.");
+            })
+        }
+        ANTIGRAVITY_SIGN_IN | ANTIGRAVITY_GET_CODE => {
+            if let Some(url) = state.url.clone() {
+                open_antigravity_url(h, &url);
+                return;
+            }
+            if state.login.is_some() {
+                return;
+            }
+            antigravity_account::Login::start().map(|login| {
+                state.login = Some(login);
+                set(GetDlgItem(h, ANTIGRAVITY_STATUS), "Opening Google sign-in…");
+            })
+        }
+        ANTIGRAVITY_ENTER_CODE => {
+            let field = form::Field {
+                password: true,
+                ..form::Field::text("Google authorization code or callback URL", "")
+            };
+            // The modal dialog pumps the settings timer. Reacquire the pending login afterward.
+            let Some(code) = form::show(h, "Enter Antigravity code", vec![field])
+                .and_then(|mut values| values.pop()) else {
+                    return;
+                };
+            let Some(state) = antigravity_state(h).as_mut() else {
+                return;
+            };
+            if let Some(login) = state.login.as_mut() {
+                login.submit(&code).map(|()| {
+                    state.sent_code = true;
+                    set(GetDlgItem(h, ANTIGRAVITY_STATUS), "Connecting to Antigravity…");
+                })
+            } else {
+                Err(std::io::Error::other("The authorization request expired. Select Get code to retry."))
+            }
+        }
+        _ => return,
+    };
+    match result {
+        Ok(()) => {
+            poll_antigravity(h);
+            if let Some(account) = antigravity_state(h).as_ref() {
+                if account.login.is_some() || account.logout.is_some() || account.usage.is_some() {
+                    SetTimer(h, ANTIGRAVITY_TIMER, 150, None);
+                }
+            }
+        }
+        Err(error) => notify_error(h, "Antigravity", &error.to_string()),
+    }
+}
 const PERSONALIZATION: i32 = 2280;
 const USAGE_SECTION: i32 = 2290;
 pub const SEARCH: i32 = 2297;
@@ -204,9 +403,16 @@ unsafe fn navigate(h: H, target: i32) {
         GENERAL => updates::opened(h),
         CONNECTIONS => {
             PostMessageW(GetParent(h), remote::COMMAND, remote::REFRESH, 0);
+            if current_choice(h, ANTIGRAVITY) == 1 || antigravity::requested() {
+                refresh_antigravity(h);
+            }
         }
         USAGE_SECTION => {
-            PostMessageW(GetParent(h), usage_page::COMMAND, usage_page::OPEN, 0);
+            if antigravity::requested() {
+                refresh_antigravity(h);
+            } else {
+                PostMessageW(GetParent(h), usage_page::COMMAND, usage_page::OPEN, 0);
+            }
         }
         _ => {}
     }
@@ -682,12 +888,16 @@ unsafe fn section(h: H, selected: i32) {
     }
     let mut child = GetWindow(h, GW_CHILD);
     let account_view = usage_web::active(GetDlgItem(h, usage_page::BROWSER));
+    let antigravity = antigravity::requested();
     while child != 0 {
         let group = GetWindowLongPtrW(child, GWLP_USERDATA) as i32;
         let id = GetDlgCtrlID(child);
         let allowed = match id {
-            usage_page::BROWSER | usage_page::SIGN_IN => account_view,
-            usage_page::PANEL | usage_page::HISTORY => !account_view,
+            usage_page::BROWSER | usage_page::SIGN_IN => !antigravity && account_view,
+            usage_page::PANEL | usage_page::HISTORY => !antigravity && !account_view,
+            usage_page::WEB | usage_page::REFRESH | usage_page::FILTER | usage_page::GROUP
+            | usage_page::RANGE | usage_page::PREVIEW_LIMIT | usage_page::REDEEM => !antigravity,
+            ANTIGRAVITY_USAGE | ANTIGRAVITY_REFRESH | ANTIGRAVITY_OPEN_USAGE => antigravity,
             _ => true,
         };
         ShowWindow(
@@ -809,6 +1019,7 @@ unsafe fn read_selections(h: H, s: &mut Settings) {
     s.client.notification_sound = theme::NotificationSound::from_index(read(NOTIFICATION_SOUND));
     s.client.close_to_tray = read(CLOSE_TO_TRAY) == 1;
     s.client.antigravity = read(ANTIGRAVITY) == 1;
+    s.client.default_harness = theme::Harness::from_index(read(DEFAULT_HARNESS));
     s.client.pointer_cursors = read(POINTER_CURSORS) == 1;
     s.auto_usage = read(USAGE_AUTO) == 1;
     s.startup = (read(MODE).min(2)) as u32;
@@ -842,6 +1053,7 @@ unsafe fn sync(h: H, s: &Settings) {
         (NOTIFICATION_SOUND, s.client.notification_sound as usize),
         (CLOSE_TO_TRAY, s.client.close_to_tray as usize),
         (ANTIGRAVITY, s.client.antigravity as usize),
+        (DEFAULT_HARNESS, s.client.default_harness as usize),
         (POINTER_CURSORS, s.client.pointer_cursors as usize),
         (USAGE_AUTO, s.auto_usage as usize),
     ] {
@@ -887,6 +1099,10 @@ unsafe fn sync(h: H, s: &Settings) {
 unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
     if m == WM_INITDIALOG {
         SetWindowLongPtrW(h, GWLP_USERDATA, l);
+        let antigravity = Box::into_raw(Box::<AntigravityAccount>::default());
+        if SetPropW(h, wide(ANTIGRAVITY_ACCOUNT).as_ptr(), antigravity as isize) == 0 {
+            drop(Box::from_raw(antigravity));
+        }
         set(h, "Codex Lite options");
         let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(h).max(96);
         let mut parent: RECT = zeroed();
@@ -1356,48 +1572,61 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         button("Archived chats…", archive::BUTTON, 216, 215, 200);
         group.set(CONNECTIONS as isize);
         heading("Connections");
-        label("Enable Antigravity", 216, 395, 150);
-        dropdown(ANTIGRAVITY, 370, 395, 88, &["Off", "On"]);
-        button("Sign in to Antigravity…", ANTIGRAVITY_SIGN_IN, 469, 395, 205);
+        label("Enable Antigravity", 216, 73, 150);
+        dropdown(ANTIGRAVITY, 370, 73, 88, &["Off", "On"]);
+        button("Sign in to Antigravity", ANTIGRAVITY_SIGN_IN, 469, 73, 205);
+        label("Default harness", 216, 111, 150);
+        dropdown(DEFAULT_HARNESS, 370, 111, 126, &theme::Harness::LABELS);
+        button("Get code", ANTIGRAVITY_GET_CODE, 503, 111, 78);
+        button("Enter code", ANTIGRAVITY_ENTER_CODE, 588, 111, 86);
+        make("STATIC", "", SS_NOPREFIX, ANTIGRAVITY_STATUS, 216, 148, 458, 28);
         make(
             "STATIC",
             "Remote control is off",
             SS_CENTERIMAGE | SS_NOPREFIX,
             remote::STATUS,
             216,
-            72,
+            178,
             458,
             32,
         );
-        button("Allow remote access", remote::TOGGLE as i32, 216, 111, 208);
-        button("Refresh status", remote::REFRESH as i32, 437, 111, 170);
-        button("Pair a device", remote::PAIR as i32, 216, 152, 208);
-        button("Paired devices", remote::DEVICES as i32, 437, 152, 170);
-        make("STATIC", "", SS_NOPREFIX, remote::DETAIL, 216, 195, 306, 75);
-        make("STATIC", "", SS_OWNERDRAW, remote::QR, 536, 198, 138, 146);
-        button(
+        button("Allow remote access", remote::TOGGLE as i32, 216, 211, 153);
+        button("Refresh status", remote::REFRESH as i32, 377, 211, 143);
+        button("Pair a device", remote::PAIR as i32, 216, 249, 153);
+        button("Paired devices", remote::DEVICES as i32, 377, 249, 143);
+        make("STATIC", "", SS_NOPREFIX, remote::DETAIL, 216, 285, 306, 55);
+        make("STATIC", "", SS_OWNERDRAW, remote::QR, 536, 251, 138, 146);
+        button_at(
             "Control other devices in Codex ↗",
             remote::OTHER as i32,
             216,
-            270,
+            343,
             300,
+            26,
         );
-        button(
+        button_at(
             "SSH connections in Codex ↗",
             remote::SSH as i32,
             216,
-            310,
+            373,
             300,
+            26,
         );
-        button(
+        button_at(
             "Keep PC awake while hosting: Off",
             remote::KEEP_AWAKE as i32,
             216,
-            350,
+            403,
             300,
+            26,
         );
         group.set(USAGE_SECTION as isize);
-        heading("Usage");
+        heading(if antigravity::requested() { "Antigravity Usage" } else { "Usage" });
+        if antigravity::requested() {
+            button("Refresh", ANTIGRAVITY_REFRESH, 216, 73, 99);
+            button("Open Antigravity quotas ↗", ANTIGRAVITY_OPEN_USAGE, 324, 73, 240);
+            make("STATIC", "", SS_NOPREFIX, ANTIGRAVITY_USAGE, 216, 123, 458, 265);
+        }
         button("Usage history", usage_page::HISTORY, 216, 73, 130);
         button("OpenAI usage", usage_page::WEB, 352, 73, 130);
         button("Refresh", usage_page::REFRESH, 596, 73, 78);
@@ -1480,6 +1709,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             (APPEARANCE, TRANS_VALUE, "Wallpaper output transparency percentage"),
             (GENERAL, DEFAULT_WORKSPACE, "Default workspace folder"),
             (GENERAL, DATA_DIRECTORY, "App data folder"),
+            (CONNECTIONS, DEFAULT_HARNESS, "Default harness"),
         ] {
             search_index.entries.push(SearchEntry {
                 group,
@@ -1501,6 +1731,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         }
         SendMessageW(h, DM_SETDEFID, IDOK as usize, 0);
         sync(h, &*(l as *const Settings));
+        poll_antigravity(h);
         navigate(h, remembered_tab());
         return 1;
     }
@@ -1591,6 +1822,10 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
     }
     if m == WM_NCDESTROY {
         usage_web::close();
+        let account = RemovePropW(h, wide(ANTIGRAVITY_ACCOUNT).as_ptr()) as *mut AntigravityAccount;
+        if !account.is_null() {
+            drop(Box::from_raw(account));
+        }
         remember_tab(RemovePropW(h, wide(LAST_TAB_PROPERTY).as_ptr()) as i32);
         RemovePropW(h, wide(SHOW_SAVED).as_ptr());
         let saved = RemovePropW(h, wide(LAST_APPLIED).as_ptr()) as *mut Settings;
@@ -1646,6 +1881,10 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         refresh_apply(h, &*ptr);
         return 1;
     }
+    if m == WM_TIMER && w == ANTIGRAVITY_TIMER {
+        poll_antigravity(h);
+        return 1;
+    }
     if m == WM_CLOSE {
         PostMessageW(GetParent(h), CLOSED, 0, 0);
         return 1;
@@ -1680,6 +1919,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
                         sync(h, &*ptr);
                     }
                     PLACEMENT => (*ptr).placement = selection,
+                    ANTIGRAVITY if selection == 1 => refresh_antigravity(h),
                     usage_page::GROUP => {
                         PostMessageW(
                             GetParent(h),
@@ -1706,16 +1946,8 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
                 PostMessageW(GetParent(h), usage_page::COMMAND, usage_page::UPDATE, -1);
             }
         }
-        ANTIGRAVITY_SIGN_IN => {
-            use std::os::windows::process::CommandExt;
-            if let Err(error) = antigravity::executable().and_then(|exe| {
-                std::process::Command::new(exe).args(["acp", "--login"])
-                    .creation_flags(0x00000010) // CREATE_NEW_CONSOLE
-                    .spawn()
-            }) {
-                notify_error(h, "Antigravity sign-in", &error.to_string());
-            }
-        }
+        ANTIGRAVITY_SIGN_IN | ANTIGRAVITY_GET_CODE | ANTIGRAVITY_ENTER_CODE
+        | ANTIGRAVITY_REFRESH | ANTIGRAVITY_OPEN_USAGE => antigravity_command(h, (w & 65535) as i32),
         usage_page::REFRESH
         | usage_page::PREVIEW_LIMIT
         | usage_page::REDEEM
@@ -1946,6 +2178,9 @@ pub unsafe fn open_usage(pane: H) {
 
 pub unsafe fn open_account_analytics(pane: H) {
     open_usage(pane);
+    if antigravity::requested() {
+        return;
+    }
     PostMessageW(
         GetParent(pane),
         usage_page::COMMAND,
@@ -2265,7 +2500,8 @@ mod tests {
                                     || rect.left >= other.right
                                     || rect.bottom <= other.top
                                     || rect.top >= other.bottom,
-                                "Options controls overlap in section {section_id}"
+                                "Control {} overlaps another control in section {section_id}",
+                                GetDlgCtrlID(child)
                             );
                         }
                         children.push(rect);
@@ -2383,6 +2619,10 @@ mod tests {
             assert_eq!(draft.general.content_face.name(), "Times New Roman");
             assert_eq!(draft.client.ui_face.name(), "Arial");
             assert_eq!(draft.client.ui_font_size, 18);
+            select_choice(h, DEFAULT_HARNESS, 1);
+            read_selections(h, &mut draft);
+            assert_eq!(draft.client.default_harness, theme::Harness::Antigravity);
+            assert_eq!(text(GetDlgItem(h, ANTIGRAVITY_SIGN_IN)), "Sign in to Antigravity");
 
             SendMessageW(h, WM_COMMAND, BACKGROUND as usize, 0);
             assert!(!draft.background);

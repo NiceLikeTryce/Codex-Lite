@@ -181,6 +181,33 @@ pub unsafe fn draw_prompt_copy(dc: HDC, rect: RECT, hovered: bool) {
     });
 }
 
+unsafe fn draw_compose(dc: HDC, x: f32, y: f32, color: u32) {
+    smooth(dc, |graphics| {
+        stroke(argb(color), 1.35, |pen| {
+            let outline = [
+                PointF { X: x + 1.0, Y: y - 6.0 },
+                PointF { X: x - 4.5, Y: y - 6.0 },
+                PointF { X: x - 6.0, Y: y - 4.5 },
+                PointF { X: x - 6.0, Y: y + 4.5 },
+                PointF { X: x - 4.5, Y: y + 6.0 },
+                PointF { X: x + 4.5, Y: y + 6.0 },
+                PointF { X: x + 6.0, Y: y + 4.5 },
+                PointF { X: x + 6.0, Y: y },
+            ];
+            GdipDrawLines(graphics, pen, outline.as_ptr(), outline.len() as i32);
+            let pencil = [
+                PointF { X: x - 1.5, Y: y + 2.0 },
+                PointF { X: x - 0.8, Y: y - 0.5 },
+                PointF { X: x + 5.6, Y: y - 6.9 },
+                PointF { X: x + 7.4, Y: y - 5.1 },
+                PointF { X: x + 1.0, Y: y + 1.3 },
+                PointF { X: x - 1.5, Y: y + 2.0 },
+            ];
+            GdipDrawLines(graphics, pen, pencil.as_ptr(), pencil.len() as i32);
+        });
+    });
+}
+
 const MODEL_LEFT_PADDING: i32 = 8;
 const MODEL_ARROW_LANE: i32 = 24;
 pub const MODEL_CHROME_WIDTH: i32 = MODEL_LEFT_PADDING + MODEL_ARROW_LANE + 2;
@@ -1989,34 +2016,6 @@ pub unsafe fn draw(b: isize) -> isize {
             SetTextColor(dc, group_ink);
         } else {
             let mid = (rect.top + rect.bottom) / 2;
-            let glyph = if selected {
-                rgb(121, 224, 211)
-            } else {
-                rgb(105, 169, 186)
-            };
-            let shape = RECT {
-                left: rect.left + 10,
-                top: mid - 5,
-                right: rect.left + 24,
-                bottom: mid + 5,
-            };
-            card(
-                dc,
-                shape,
-                if selected { rgb(14, 63, 79) } else { NAV },
-                glyph,
-                4,
-            );
-            fill(
-                dc,
-                RECT {
-                    left: rect.left + 12,
-                    top: mid + 4,
-                    right: rect.left + 15,
-                    bottom: mid + 7,
-                },
-                glyph,
-            );
             bounds.left += 33;
             let color = match activity {
                 order::Activity::Idle => None,
@@ -2039,6 +2038,22 @@ pub unsafe fn draw(b: isize) -> isize {
             }
         }
         bounds.right -= 7;
+        flags = DT_LEFT;
+    } else if id == SIDEBAR_NEW_CHAT {
+        backdrop(dc, rect, item.hwndItem, true);
+        if !disabled && (selected || hovered || item.itemState & ODS_FOCUS != 0) {
+            highlight(dc, rect, NAV, if selected { 17 } else { 10 });
+        }
+        let ink = if disabled { MUTED } else { NAV_INK };
+        draw_compose(
+            dc,
+            (rect.left + 17) as f32,
+            (rect.top + rect.bottom) as f32 / 2.0,
+            ink,
+        );
+        bounds.left += 33;
+        label = wide(&text(item.hwndItem));
+        SetTextColor(dc, theme::color(ink));
         flags = DT_LEFT;
     } else {
         let sidebar = matches!(id, OPTIONS | MORE) && !sidebar_collapsed(GetParent(item.hwndItem));

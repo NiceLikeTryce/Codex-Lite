@@ -335,6 +335,25 @@ pub fn test_follow_up_mode(steer: bool) {
     THEME.with(|theme| theme.borrow_mut().settings.workflow.steer_followups = steer);
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Harness {
+    #[default]
+    Codex,
+    Antigravity,
+}
+
+impl Harness {
+    pub const LABELS: [&str; 2] = ["Codex", "Antigravity"];
+
+    pub fn from_index(index: usize) -> Self {
+        if index == 1 { Self::Antigravity } else { Self::Codex }
+    }
+
+    pub fn label(self) -> &'static str {
+        Self::LABELS[self as usize]
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct ClientSettings {
     pub default_permissions: usize,
@@ -345,6 +364,7 @@ pub struct ClientSettings {
     pub notification_sound: NotificationSound,
     pub close_to_tray: bool,
     pub antigravity: bool,
+    pub default_harness: Harness,
     pub pointer_cursors: bool,
     pub shortcuts: shortcuts::Shortcuts,
 }
@@ -359,6 +379,7 @@ impl Default for ClientSettings {
             notification_sound: NotificationSound::Codex,
             close_to_tray: true,
             antigravity: false,
+            default_harness: Harness::Codex,
             pointer_cursors: true,
             shortcuts: shortcuts::Shortcuts::default(),
         }
@@ -388,6 +409,10 @@ impl ClientSettings {
                 .as_bool()
                 .unwrap_or(defaults.close_to_tray),
             antigravity: value["antigravity"].as_bool().unwrap_or(false),
+            default_harness: match value["defaultHarness"].as_str() {
+                Some("Antigravity") => Harness::Antigravity,
+                _ => Harness::Codex,
+            },
             pointer_cursors: value["pointerCursors"]
                 .as_bool()
                 .unwrap_or(defaults.pointer_cursors),
@@ -658,7 +683,8 @@ impl Settings {
                     "client": {"permissions":self.client.default_permissions,"uiFontSize":self.client.ui_font_size,"uiFontFamily":self.client.ui_face.name(),
                     "reduceMotion":self.client.reduce_motion,"permissionNotifications":self.client.permission_notifications,
                     "notificationSound":self.client.notification_sound.key(),"closeToTray":self.client.close_to_tray,"pointerCursors":self.client.pointer_cursors,
-                    "antigravity":self.client.antigravity,"shortcuts":self.client.shortcuts.labels()}}),
+                    "antigravity":self.client.antigravity,"defaultHarness":self.client.default_harness.label(),
+                    "shortcuts":self.client.shortcuts.labels()}}),
             )?,
         )?;
         let old = launch_mode();
@@ -1270,6 +1296,7 @@ mod tests {
             notification_sound: NotificationSound::Silent,
             close_to_tray: true,
             antigravity: true,
+            default_harness: Harness::Antigravity,
             pointer_cursors: true,
             shortcuts: shortcuts::Shortcuts::default(),
         };

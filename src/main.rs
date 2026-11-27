@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod appearance;
 mod antigravity;
+mod antigravity_account;
 mod archive;
 mod browser;
 mod chatmenu;
@@ -86,6 +87,7 @@ const SEARCH_TIMER: usize = 91;
 const JUMP_LATEST: usize = 146;
 const REFRESH_CHAT: usize = 147;
 const SIDEBAR_TOGGLE: usize = 149;
+const SIDEBAR_NEW_CHAT: usize = 150;
 const SIDEBAR_MOTION_TIMER: usize = 0x5349;
 const SIDEBAR_MOTION_MS: u64 = 190;
 const OUTPUT_SCROLLED: u32 = WM_APP + 79;
@@ -998,6 +1000,7 @@ impl App {
         }
         appearance::install_hover(list);
         let buttons = [
+            (SIDEBAR_NEW_CHAT, "New chat"),
             (PLUS, "Add files and more"),
             (OPTIONS, "Options"),
             (SIDEBAR_TOGGLE, "Collapse chat list"),
@@ -1012,7 +1015,7 @@ impl App {
             let button = control(w, "BUTTON", s, WS_TABSTOP | BS_OWNERDRAW as u32, id, font);
             if matches!(
                 id,
-                MODEL | OPTIONS | PLUS | TURN_ACTION | SIDEBAR_TOGGLE | JUMP_LATEST
+                MODEL | OPTIONS | PLUS | TURN_ACTION | SIDEBAR_TOGGLE | SIDEBAR_NEW_CHAT | JUMP_LATEST
             ) {
                 appearance::install_hover(button);
             }
@@ -1313,7 +1316,7 @@ impl App {
     unsafe fn sidebar_list_bounds(&self, width: i32, height: i32) -> RECT {
         let full = appearance::sidebar_width(width);
         let visible = appearance::chat_sidebar_width(self.w, width);
-        let top = appearance::BRAND_HEIGHT + 39;
+        let top = appearance::BRAND_HEIGHT + 71;
         let bottom = height - if self.cursor.is_some() { 119 } else { 83 };
         let count = SendMessageW(self.list, LB_GETCOUNT, 0, 0).max(0) as i32;
         let row = SendMessageW(self.list, LB_GETITEMHEIGHT, 0, 0).max(1) as i32;
@@ -1416,6 +1419,13 @@ impl App {
                     appearance::BRAND_HEIGHT,
                     full_sidebar - 28,
                     29,
+                );
+                mv(
+                    self.btn(SIDEBAR_NEW_CHAT),
+                    10 + slide,
+                    appearance::BRAND_HEIGHT + 35,
+                    full_sidebar - 20,
+                    30,
                 );
                 let list = self.sidebar_list_bounds(w, h);
                 mv(
@@ -1543,6 +1553,7 @@ impl App {
             for (control, visible) in [
                 (self.sidebar, !collapsed),
                 (self.search, !collapsed),
+                (self.btn(SIDEBAR_NEW_CHAT), !collapsed),
                 (self.list, !collapsed),
                 (self.project_label, !collapsed),
                 (self.usage, !collapsed),
@@ -2095,10 +2106,13 @@ impl App {
                                 || !self.extra.draft.items.is_empty())
                     }
                     MODEL => enabled,
+                    SIDEBAR_NEW_CHAT => self.can_new_chat(),
                     MORE => self.online && can_switch && self.cursor.is_some(),
                     _ => true,
                 };
                 let visible = match *id {
+                    SIDEBAR_NEW_CHAT => appearance::sidebar_motion_width(self.w)
+                        .map_or_else(|| !appearance::sidebar_collapsed(self.w), |width| width > 0),
                     MORE => self.cursor.is_some()
                         && appearance::sidebar_motion_width(self.w)
                             .map_or_else(|| !appearance::sidebar_collapsed(self.w), |width| width > 0),
@@ -2135,6 +2149,22 @@ impl App {
     }
     fn can_new_chat(&self) -> bool {
         self.online && !self.starting_turn() && !self.extra.scheduled_window
+    }
+
+    fn open_antigravity_window(&self, new_chat: bool) {
+        let result = antigravity::executable()
+            .and_then(|_| std::env::current_exe())
+            .and_then(|exe| {
+                let mut command = std::process::Command::new(exe);
+                command.args(["--antigravity", "--workspace"]).arg(&self.workspace);
+                if new_chat {
+                    command.arg("--new-chat");
+                }
+                command.spawn()
+            });
+        if let Err(error) = result {
+            form::message(self.w, &error.to_string(), "Antigravity", MB_OK | MB_ICONWARNING);
+        }
     }
 
     fn refresh_view(&mut self) {
@@ -2974,22 +3004,18 @@ impl App {
             HEADING => unsafe { self.chat_menu() },
             TITLE_EDIT if notify == EN_KILLFOCUS => self.finish_title(true),
             REFRESH_CHAT => self.refresh_view(),
-            NEW if self.can_new_chat() => {
+            NEW | SIDEBAR_NEW_CHAT if self.can_new_chat() => {
                 if !self.server.antigravity && theme::client(|settings| settings.antigravity) {
-                    let field = form::Field { choices: &["Codex", "Antigravity"], ..form::Field::text("Agent", "Codex") };
+                    let default = theme::client(|settings| settings.default_harness.label());
+                    let field = form::Field {
+                        choices: &theme::Harness::LABELS,
+                        ..form::Field::text("Harness", default)
+                    };
                     let Some(choice) = form::show(self.w, "New chat", vec![field]).and_then(|mut values| values.pop()) else {
                         return;
                     };
                     if choice == "Antigravity" {
-                        match antigravity::executable().and_then(|_| std::env::current_exe())
-                            .and_then(|exe| std::process::Command::new(exe)
-                                .args(["--antigravity", "--new-chat", "--workspace"]).arg(&self.workspace).spawn())
-                        {
-                            Ok(_) => {}
-                            Err(error) => {
-                                form::message(self.w, &error.to_string(), "Antigravity", MB_OK | MB_ICONWARNING);
-                            }
-                        }
+                        self.open_antigravity_window(true);
                         return;
                     }
                 }
