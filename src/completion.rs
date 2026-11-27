@@ -74,6 +74,11 @@ fn background_watcher_recovers_each_turn_once_even_after_the_badge_is_cleared() 
             std::ptr::null(),
         );
         let mut app = App::new(w, Server::launch(0).unwrap());
+        let mut settings = theme::Settings::default();
+        settings.general.notifications = theme::CompletionAlerts::Always;
+        settings.workflow.steer_followups = false;
+        theme::test_palette(settings.clone());
+        let alerts = &notifications::COMPLETION_ALERTS_SENT;
         app.selected = "visible-chat".into();
         app.online = true;
         let finished = |id| json!({"id":id,"status":"completed","items":[]});
@@ -97,18 +102,36 @@ fn background_watcher_recovers_each_turn_once_even_after_the_badge_is_cleared() 
         app.probe_running_completions();
         assert_eq!(app.seq, request);
         app.response(request, &json!({"result":{"data":[finished("first")]}}));
+        assert_eq!(alerts.get(), 1);
         assert!(!app.background.contains_key("other-chat"));
         assert!(app.completed_chats.remove("other-chat"));
         app.rows.push(("other-chat".into(), "Other chat".into()));
         app.event(json!({"method":"turn/completed","params":{"threadId":"other-chat","turn":finished("first")}}));
         assert!(!app.completed_chats.contains("other-chat"));
+        assert_eq!(alerts.get(), 1);
         for id in ["second", "third"] {
             app.event(json!({"method":"turn/completed","params":{"threadId":"other-chat","turn":finished(id)}}));
             assert!(app.completed_chats.contains("other-chat"));
         }
         assert_eq!(app.finished_turns.len(), 3);
+        assert_eq!(alerts.get(), 3);
         app.sync_completion_watch();
         assert!(!app.watching_completions);
+        app.event(json!({"method":"turn/started","params":{"threadId":app.selected,"turn":{"id":"queued"}}}));
+        app.submit_follow_up("Next question".into());
+        assert_eq!(app.queued_count(), 1);
+        app.event(json!({"method":"turn/completed","params":{"threadId":app.selected,"turn":finished("queued")}}));
+        assert!(app.busy);
+        assert!(!app.completed_chats.contains(&app.selected));
+        assert_eq!(alerts.get(), 4);
+        app.event(json!({"method":"turn/completed","params":{"threadId":app.selected,"turn":finished("queued")}}));
+        assert_eq!(alerts.get(), 4);
+        app.event(json!({"method":"turn/completed","params":{"threadId":app.selected,"turn":{"id":"stopped","status":"interrupted"}}}));
+        assert_eq!(alerts.get(), 4);
+        settings.general.notifications = theme::CompletionAlerts::Off;
+        theme::test_palette(settings);
+        app.event(json!({"method":"turn/completed","params":{"threadId":"other-chat","turn":finished("muted")}}));
+        assert_eq!(alerts.get(), 4);
         DestroyWindow(w);
     }
 }
@@ -162,7 +185,7 @@ impl App {
     }
 
     pub(super) fn probe_running_completions(&mut self) {
-        if !self.watching_completions || unsafe { notifications::focused(self.w) } {
+        if !self.watching_completions {
             return;
         }
         let runs: Vec<_> = std::iter::once(self.selected.as_str())
@@ -182,7 +205,7 @@ impl App {
             self.req(
                 Pending::CompletionWatch(chat.clone(), turn),
                 "thread/turns/list",
-                json!({"threadId":chat,"sortDirection":"desc","itemsView":"notLoaded","limit":1}),
+                json!({"threadId":chat,"sortDirection":"desc","itemsView":"notLoaded","limit":3}),
             );
         }
     }

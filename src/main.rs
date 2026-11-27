@@ -3622,11 +3622,6 @@ impl App {
             self.completed_chats.insert(thread.to_owned());
         }
         self.rebuild_list();
-        if completed && !self.extra.scheduled_window {
-            unsafe {
-                notifications::completed(self.w);
-            }
-        }
     }
 
     fn event(&mut self, m: Value) {
@@ -3696,6 +3691,16 @@ impl App {
             self.question_panel.clear_live(Some(thread));
         }
         let completed = method == "turn/completed" && strv(&p["turn"], "status") == "completed";
+        if completed
+            && !thread.is_empty()
+            && !strv(&p["turn"], "id").is_empty()
+            && !self.extra.scheduled_window
+            && (thread == self.selected
+                || self.background.contains_key(thread)
+                || self.rows.iter().any(|(id, _)| id == thread))
+        {
+            unsafe { notifications::completed(self.w) };
+        }
         if method == "turn/started" && !thread.is_empty() {
             self.completed_chats.remove(thread);
         }
@@ -4764,6 +4769,10 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
             let limits = &mut *(b as *mut MINMAXINFO);
             limits.ptMinTrackSize.x = 790;
             limits.ptMinTrackSize.y = 555;
+            0
+        }
+        WM_TIMER if a == notifications::EXPIRY_TIMER => {
+            notifications::expire(w);
             0
         }
         WM_SIZE | WM_TIMER | WM_COMMAND => {

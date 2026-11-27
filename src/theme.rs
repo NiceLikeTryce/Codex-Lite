@@ -840,8 +840,24 @@ pub fn font_sizes() -> (u32, u32) {
         )
     })
 }
-pub fn completion_alerts() -> CompletionAlerts {
-    THEME.with(|theme| theme.borrow().settings.general.notifications)
+pub fn completion_preferences() -> (CompletionAlerts, NotificationSound) {
+    // Separate Codex Lite windows can share settings while running in different processes.
+    if !cfg!(test) {
+        if let Some(saved) = config_path()
+            .ok()
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        {
+            return (
+                CompletionAlerts::read(&saved["general"]["notifications"]),
+                NotificationSound::read(&saved["client"]["notificationSound"]),
+            );
+        }
+    }
+    THEME.with(|theme| {
+        let theme = theme.borrow();
+        (theme.settings.general.notifications, theme.settings.client.notification_sound)
+    })
 }
 pub fn current() -> Settings {
     THEME.with(|t| t.borrow().settings.clone())

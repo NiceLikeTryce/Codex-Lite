@@ -1,18 +1,27 @@
 use super::*;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     sync::{mpsc, OnceLock},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::Shell::*;
 
 pub const MESSAGE: u32 = WM_APP + 22;
 pub const TRAY_MESSAGE: u32 = WM_APP + 23;
 pub const QUIT: u32 = WM_APP + 24;
+pub const EXPIRY_TIMER: usize = 0x4e43;
 const PERMISSION_ICON: u32 = 1;
 const TRAY_ICON: u32 = 2;
-const COMPLETION_ICON: u32 = 3;
+const FIRST_COMPLETION_ICON: u32 = 3;
 thread_local! {
     static TRAY_OWNER: Cell<H> = const { Cell::new(0) };
+    static NEXT_COMPLETION_ICON: Cell<u32> = const { Cell::new(FIRST_COMPLETION_ICON) };
+    static COMPLETION_ICONS: RefCell<HashMap<u32, Instant>> = RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static COMPLETION_ALERTS_SENT: Cell<usize> = const { Cell::new(0) };
 }
 
 pub unsafe fn taskbar_created() -> u32 {
@@ -116,14 +125,15 @@ fn icon_data(w: H, id: u32) -> NOTIFYICONDATAW {
 }
 
 pub unsafe fn completed(w: H) {
+    let (alerts, sound) = theme::completion_preferences();
+    let Some(sound) = completion_feedback(focused(w), alerts, sound) else {
+        return;
+    };
+    #[cfg(test)]
+    COMPLETION_ALERTS_SENT.set(COMPLETION_ALERTS_SENT.get() + 1);
     if cfg!(test) {
         return;
     }
-    let (sound, show_balloon) = completion_feedback(
-        focused(w),
-        theme::completion_alerts(),
-        theme::client(|settings| settings.notification_sound),
-    );
     match sound {
         theme::NotificationSound::Codex => play_codex_sound(),
         theme::NotificationSound::Windows => {
@@ -131,8 +141,16 @@ pub unsafe fn completed(w: H) {
         }
         theme::NotificationSound::Silent => {}
     }
-    if show_balloon {
-        show(w, COMPLETION_ICON, "Your response is ready.", false);
+    let id = NEXT_COMPLETION_ICON.get();
+    NEXT_COMPLETION_ICON.set(id.checked_add(1).unwrap_or(FIRST_COMPLETION_ICON));
+    if show(w, id, "Your response is ready.", false) {
+        COMPLETION_ICONS.with(|icons| {
+            let mut icons = icons.borrow_mut();
+            if icons.is_empty() {
+                SetTimer(w, EXPIRY_TIMER, 30_000, None);
+            }
+            icons.insert(id, Instant::now());
+        });
     }
 }
 
@@ -140,20 +158,13 @@ fn completion_feedback(
     focused: bool,
     alerts: theme::CompletionAlerts,
     sound: theme::NotificationSound,
-) -> (theme::NotificationSound, bool) {
-    let balloon = match alerts {
+) -> Option<theme::NotificationSound> {
+    let enabled = match alerts {
         theme::CompletionAlerts::Off => false,
         theme::CompletionAlerts::Background => !focused,
         theme::CompletionAlerts::Always => true,
     };
-    (
-        if focused {
-            theme::NotificationSound::Silent
-        } else {
-            sound
-        },
-        balloon,
-    )
+    enabled.then_some(sound)
 }
 
 pub(super) unsafe fn focused(w: H) -> bool {
@@ -175,7 +186,7 @@ pub unsafe fn permission(w: H) {
     }
 }
 
-unsafe fn show(w: H, id: u32, message: &str, windows_sound: bool) {
+unsafe fn show(w: H, id: u32, message: &str, windows_sound: bool) -> bool {
     let mut data = icon_data(w, id);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = MESSAGE;
@@ -192,9 +203,11 @@ unsafe fn show(w: H, id: u32, message: &str, windows_sound: bool) {
     }
     let message = wide(message);
     data.szInfo[..message.len()].copy_from_slice(&message);
-    if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
+    let posted = Shell_NotifyIconW(NIM_MODIFY, &data) != 0;
+    if !posted {
         Shell_NotifyIconW(NIM_DELETE, &icon_data(w, id));
     }
+    posted
 }
 
 #[link(name = "winmm")]
@@ -238,7 +251,7 @@ fn play_codex_sound() {
 }
 
 pub unsafe fn event(w: H, id: u32, message: u32) {
-    if !matches!(id, PERMISSION_ICON | COMPLETION_ICON) {
+    if id != PERMISSION_ICON && !COMPLETION_ICONS.with(|icons| icons.borrow().contains_key(&id)) {
         return;
     }
     if id == PERMISSION_ICON
@@ -254,30 +267,58 @@ pub unsafe fn event(w: H, id: u32, message: u32) {
         message,
         NIN_BALLOONUSERCLICK | NIN_BALLOONTIMEOUT | NIN_BALLOONHIDE
     ) {
+        COMPLETION_ICONS.with(|icons| {
+            let mut icons = icons.borrow_mut();
+            icons.remove(&id);
+            if icons.is_empty() {
+                KillTimer(w, EXPIRY_TIMER);
+            }
+        });
         Shell_NotifyIconW(NIM_DELETE, &icon_data(w, id));
     }
 }
 
 pub unsafe fn clear(w: H) {
-    for id in [PERMISSION_ICON, COMPLETION_ICON] {
+    KillTimer(w, EXPIRY_TIMER);
+    Shell_NotifyIconW(NIM_DELETE, &icon_data(w, PERMISSION_ICON));
+    for id in COMPLETION_ICONS.with(|icons| icons.take()).into_keys() {
+        Shell_NotifyIconW(NIM_DELETE, &icon_data(w, id));
+    }
+}
+
+pub unsafe fn expire(w: H) {
+    let expired = COMPLETION_ICONS.with(|icons| {
+        let mut expired = Vec::new();
+        let mut icons = icons.borrow_mut();
+        icons.retain(|&id, posted| {
+            if posted.elapsed() < Duration::from_secs(120) {
+                return true;
+            }
+            expired.push(id);
+            false
+        });
+        if icons.is_empty() {
+            KillTimer(w, EXPIRY_TIMER);
+        }
+        expired
+    });
+    for id in expired {
         Shell_NotifyIconW(NIM_DELETE, &icon_data(w, id));
     }
 }
 
 #[cfg(test)]
 #[test]
-fn background_completion_sound_is_independent_of_notification_balloons() {
+fn completion_modes_gate_banners_and_every_sound_choice() {
     use theme::{CompletionAlerts as Alerts, NotificationSound as Sound};
-    assert_eq!(
-        completion_feedback(false, Alerts::Off, Sound::Codex),
-        (Sound::Codex, false)
-    );
-    assert_eq!(
-        completion_feedback(true, Alerts::Always, Sound::Codex),
-        (Sound::Silent, true)
-    );
-    assert_eq!(
-        completion_feedback(false, Alerts::Background, Sound::Silent),
-        (Sound::Silent, true)
-    );
+    for sound in [Sound::Codex, Sound::Windows, Sound::Silent] {
+        for focused in [true, false] {
+            assert_eq!(completion_feedback(focused, Alerts::Off, sound), None);
+            assert_eq!(completion_feedback(focused, Alerts::Always, sound), Some(sound));
+            assert_eq!(
+                completion_feedback(focused, Alerts::Background, sound),
+                (!focused).then_some(sound)
+            );
+        }
+    }
 }
