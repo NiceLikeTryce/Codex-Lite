@@ -25,6 +25,7 @@ pub unsafe fn refresh_sign_in(pane: H) {
 
 const LOCAL_READY: usize = 3;
 pub const SET_GROUP: usize = 4;
+pub const OPEN_OFFICIAL: usize = 5;
 pub const REFRESH: i32 = 2291;
 pub const PANEL: i32 = 2292;
 pub const FILTER: i32 = 2293;
@@ -35,6 +36,7 @@ pub const HISTORY: i32 = 2310;
 pub const GROUP: i32 = 2311;
 pub const BROWSER: i32 = 2312;
 pub const SIGN_IN: i32 = 2313;
+pub const PREVIEW_LIMIT: i32 = 2314;
 pub const GROUPS: [&str; 6] = [
     "Daily activity",
     "Weekly activity",
@@ -81,6 +83,7 @@ pub struct Page {
     pane: H,
     range: usize,
     history_view: bool,
+    native_view: bool,
     group: usize,
     local: Option<usage_history::LocalHistory>,
     local_rx: Option<Receiver<usage_history::LocalHistory>>,
@@ -326,12 +329,13 @@ impl Page {
             );
         }
         ShowWindow(get(BROWSER), if web { SW_SHOWNA } else { SW_HIDE });
+        ShowWindow(get(HISTORY), if web { SW_HIDE } else { SW_SHOWNA });
         ShowWindow(get(SIGN_IN), if web { SW_SHOWNA } else { SW_HIDE });
         refresh_sign_in(self.pane);
         ShowWindow(get(PANEL), if web { SW_HIDE } else { SW_SHOWNA });
-        ShowWindow(get(REDEEM), if web { SW_HIDE } else { SW_SHOWNA });
+        ShowWindow(get(REDEEM), SW_SHOWNA);
         EnableWindow(get(REDEEM), (!self.reset_options.is_empty()) as i32);
-        set(get(WEB), "Account analytics");
+        set(get(WEB), if web { "Native usage" } else { "OpenAI usage" });
         let label = if self.history_view {
             let group = GROUPS[self.group.min(GROUPS.len() - 1)];
             if let Some(data) = self.local.as_ref().filter(|_| self.group >= 3) {
@@ -403,7 +407,11 @@ impl App {
             }
             return;
         }
-        if IsWindowVisible(GetDlgItem(pane, HISTORY)) == 0 {
+        if IsWindowVisible(GetDlgItem(pane, WEB)) == 0 {
+            return;
+        }
+        if command == PREVIEW_LIMIT as usize {
+            PostMessageW(self.w, USAGE_LIMIT_NOTICE, 1, 0);
             return;
         }
         let browser = GetDlgItem(pane, BROWSER);
@@ -413,6 +421,8 @@ impl App {
         }
         if command == REFRESH as usize && usage_web::active(browser) {
             usage_web::refresh(browser);
+            self.refresh_limits();
+            self.request_usage(pane);
             return;
         }
         let created = self.usage_page.is_none();
@@ -424,7 +434,15 @@ impl App {
             })
         });
         match command {
-            OPEN => {}
+            OPEN | OPEN_OFFICIAL => {
+                if command == OPEN_OFFICIAL {
+                    page.native_view = false;
+                }
+                if !page.native_view && !usage_web::active(browser) {
+                    ShowWindow(browser, SW_SHOWNA);
+                    usage_web::open(browser);
+                }
+            }
             UPDATE if value >= 0 => page.range = (value as usize).min(3),
             UPDATE => {}
             SET_GROUP => page.group = (value.max(0) as usize).min(GROUPS.len() - 1),
@@ -437,7 +455,11 @@ impl App {
                 }
             }
             n if n == WEB as usize => {
-                if !usage_web::active(browser) {
+                page.native_view = usage_web::active(browser);
+                if page.native_view {
+                    usage_web::close();
+                    page.history_view = false;
+                } else {
                     ShowWindow(browser, SW_SHOWNA);
                     usage_web::open(browser);
                 }
@@ -512,7 +534,16 @@ impl App {
     pub unsafe fn usage_reply(&mut self, pane: H, request: Request, response: &Value) {
         if matches!(request, Request::Reset) {
             let error = response["error"]["message"].as_str();
-            let message = error.unwrap_or("Usage reset processed.");
+            let outcome = strv(&response["result"], "outcome");
+            if response["error"].is_null() && matches!(outcome, "reset" | "alreadyRedeemed") {
+                self.reset_usage_meter();
+            }
+            let message = error.unwrap_or(match outcome {
+                "reset" | "alreadyRedeemed" => "Usage reset applied.",
+                "nothingToReset" => "No usage window is eligible for a reset.",
+                "noCredit" => "No reset credits are available.",
+                _ => "The usage reset could not be confirmed.",
+            });
             let owner = if IsWindow(pane) != 0 { pane } else { self.w };
             form::message(
                 owner,
@@ -580,7 +611,7 @@ impl App {
             [credit] => credit,
             credits => {
                 let owner = GetDlgItem(pane, REDEEM);
-                let selected = chatmenu::themed_popup(pane, owner, self.font, 0, |menu| {
+                let selected = chatmenu::themed_popup(pane, owner, 0, |menu| {
                     for (i, (_, title)) in credits.iter().enumerate() {
                         chatmenu::add_row(menu, i + 1, title, "", false, 0);
                     }

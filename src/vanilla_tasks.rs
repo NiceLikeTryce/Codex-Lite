@@ -479,17 +479,12 @@ unsafe extern "system" fn manager_proc(window: H, message: u32, wp: usize, lp: i
     }
     if message == WM_INITDIALOG {
         SetWindowLongPtrW(window, GWLP_USERDATA, lp);
-        set(window, "Scheduled tasks");
-        let owner = GetAncestor(window, GA_ROOTOWNER);
-        let font = SendMessageW(GetDlgItem(owner, STATUS as i32), WM_GETFONT, 0, 0);
-        let font = if font == 0 {
-            GetStockObject(DEFAULT_GUI_FONT)
-        } else {
-            font
-        };
+        let font = popup::install(window, "Scheduled tasks");
+        let px = |value| popup::px(window, value);
+        let top = popup::header(window);
         let make = |class: &str, label: &str, style, id, x, y, w, h| {
             let child = control(window, class, label, style, id, font);
-            MoveWindow(child, x, y, w, h, 1);
+            MoveWindow(child, px(x), top + px(y), px(w), px(h), 1);
             child
         };
         let filter = make(
@@ -500,25 +495,27 @@ unsafe extern "system" fn manager_proc(window: H, message: u32, wp: usize, lp: i
             20,
             18,
             175,
-            31,
+            36,
         );
         appearance::install_hover(filter);
-        make(
+        let list = make(
             "LISTBOX",
             "",
-            WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT) as u32,
+            WS_TABSTOP | WS_VSCROLL
+                | (LBS_NOTIFY | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED | LBS_NOINTEGRALHEIGHT) as u32,
             TASK_LIST,
             20,
             60,
             494,
             223,
         );
-        make("STATIC", "", 0x0080, DETAIL, 20, 298, 494, 63);
+        SendMessageW(list, LB_SETITEMHEIGHT, 0, px(36) as isize);
+        make("STATIC", "", options::SS_NOPREFIX | popup::CENTER, DETAIL, 20, 298, 494, 80);
         for (caption, id, x, y, w) in [
             ("New task…", NEW_TASK, 319, 18, 195),
-            ("Edit task…", EDIT, 20, 374, 128),
-            ("Pause", PAUSE, 159, 374, 115),
-            ("Done", IDCANCEL as usize, 414, 374, 100),
+            ("Edit task…", EDIT, 20, 390, 128),
+            ("Pause", PAUSE, 159, 390, 115),
+            ("Done", IDCANCEL as usize, 414, 390, 100),
         ] {
             appearance::install_hover(make(
                 "BUTTON",
@@ -528,10 +525,9 @@ unsafe extern "system" fn manager_proc(window: H, message: u32, wp: usize, lp: i
                 x,
                 y,
                 w,
-                32,
+                36,
             ));
         }
-        appearance::popup_chrome(window);
         let mut bounds: RECT = zeroed();
         GetWindowRect(GetParent(window), &mut bounds);
         SetWindowPos(
@@ -539,8 +535,8 @@ unsafe extern "system" fn manager_proc(window: H, message: u32, wp: usize, lp: i
             0,
             bounds.left + 38,
             bounds.top + 28,
-            550,
-            460,
+            px(534),
+            top + px(445),
             SWP_NOZORDER,
         );
         (*(lp as *mut Manager)).populate(window);
@@ -560,8 +556,12 @@ unsafe extern "system" fn manager_proc(window: H, message: u32, wp: usize, lp: i
             return 1;
         }
         let item = &*(lp as *const DRAWITEMSTRUCT);
+        if item.CtlID as usize == TASK_LIST {
+            appearance::draw_popup_list_row(item);
+            return 1;
+        }
         let style = if item.CtlID as usize == FILTER {
-            appearance::SettingsButton::Dropdown
+            appearance::SettingsButton::PopupDropdown
         } else {
             appearance::SettingsButton::Action
         };

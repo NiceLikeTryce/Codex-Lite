@@ -651,7 +651,7 @@ impl App {
         let next = values["nextCursor"].as_str();
         let mut actions = Vec::new();
         const FIRST_ACTION: usize = 200;
-        let choice = chatmenu::themed_popup(pane, button, self.font, 0, |menu| {
+        let choice = chatmenu::themed_popup(pane, button, 0, |menu| {
             if devices.is_empty() {
                 chatmenu::add_row(menu, 101, "No paired devices", "", true, 0);
             }

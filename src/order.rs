@@ -53,6 +53,16 @@ fn merge(old: &[String], rows: &[(String, String)]) -> Vec<String> {
 pub const PINNED: isize = -2;
 pub const OTHER: isize = -3;
 const FIRST_PROJECT: isize = -4;
+const WORKING: isize = 1 << (isize::BITS - 2);
+const COMPLETE: isize = 1 << (isize::BITS - 3);
+const ACTIVITY_MASK: isize = WORKING | COMPLETE;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Activity {
+    Idle,
+    Working,
+    Complete,
+}
 pub fn is_group(item: isize) -> bool {
     item <= PINNED
 }
@@ -133,11 +143,24 @@ impl Groups {
     }
 }
 pub unsafe fn item(list: H, index: isize) -> isize {
-    if index < 0 {
+    row_data(list, index).0
+}
+
+pub unsafe fn row_data(list: H, index: isize) -> (isize, Activity) {
+    let data = if index < 0 {
         -1
     } else {
         SendMessageW(list, LB_GETITEMDATA, index as usize, 0)
+    };
+    if data < 0 {
+        return (data, Activity::Idle);
     }
+    let activity = match data & ACTIVITY_MASK {
+        WORKING => Activity::Working,
+        COMPLETE => Activity::Complete,
+        _ => Activity::Idle,
+    };
+    (data & !ACTIVITY_MASK, activity)
 }
 
 pub unsafe fn row_at(list: H, point: isize) -> Option<isize> {
@@ -265,7 +288,7 @@ impl App {
         };
         let pinned = self.groups.pins.contains(&id);
         let busy = self.chat_running(&id);
-        let choice = chatmenu::popup_at(self.w, pt, self.font, 0, 0, |menu| {
+        let choice = chatmenu::popup_at(self.w, pt, 0, 0, |menu| {
             let pin = if pinned { "Unpin chat" } else { "Pin chat" };
             chatmenu::add_icon_row(menu, 1, pin, appearance::MenuIcon::Pin, false, 0);
             chatmenu::add_row(menu, 2, "Rename chat…", "✎", busy, 0);
@@ -319,15 +342,14 @@ impl App {
                 i
             };
             let add_chat = |index: usize, id: &str, title: &str| {
-                let running = self.chat_running(id);
-                let displayed = if running {
-                    format!("● {title}")
+                let status = if self.chat_running(id) {
+                    WORKING
                 } else if self.completed_chats.contains(id) {
-                    format!("• {title}")
+                    COMPLETE
                 } else {
-                    title.to_owned()
+                    0
                 };
-                let i = add(&displayed, index as isize);
+                let i = add(title, index as isize | status);
                 if id == self.selected {
                     SendMessageW(self.list, LB_SETCURSEL, i as usize, 0);
                 }

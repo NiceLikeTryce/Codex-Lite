@@ -174,7 +174,8 @@ impl App {
                         self.show_steer_feedback("Queued");
                     }
                 } else if self.selected == id && self.busy {
-                    self.show_steer_feedback("Steered");
+                    self.show_running_status();
+                    self.show_steer_feedback("Follow-up sent to the current turn");
                 }
             }
             Pending::Queued(id) => {
@@ -249,7 +250,7 @@ impl App {
             && self.extra.draft.items.is_empty()
             && self.extra.draft.goal.is_empty();
         let selection =
-            chatmenu::themed_popup(self.w, self.btn(PLUS), self.font, TPM_BOTTOMALIGN, |menu| {
+            chatmenu::themed_popup(self.w, self.btn(PLUS), TPM_BOTTOMALIGN, |menu| {
                 for (index, message) in queue.iter().enumerate() {
                     let actions = CreatePopupMenu();
                     if actions != 0 {

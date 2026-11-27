@@ -75,6 +75,7 @@ pub const APPLIED: u32 = WM_APP + 32;
 pub const ACCOUNT_MANAGE: u32 = WM_APP + 34;
 pub const SHOW_ACCOUNT_ANALYTICS: u32 = WM_APP + 35;
 pub const RESTART: u32 = WM_APP + 36;
+pub const SHOW_USAGE: u32 = WM_APP + 37;
 const SECTIONS: [(i32, &str); 10] = [
     (GENERAL, "General"),
     (MODELS, "Models"),
@@ -538,46 +539,18 @@ unsafe fn choose_option(h: H, id: i32) -> Option<usize> {
     };
     let mut rect: RECT = zeroed();
     GetWindowRect(child, &mut rect);
-    let font = SendMessageW(child, WM_GETFONT, 0, 0);
-    let previews = if matches!(id, CONTENT_FACE | UI_FACE) {
-        let mut logical: LOGFONTW = zeroed();
-        let length = std::mem::size_of::<LOGFONTW>() as i32;
-        let size = if GetObjectW(font, length, (&mut logical as *mut LOGFONTW).cast()) == length {
-            logical.lfHeight.unsigned_abs() as i32
-        } else {
-            16
-        };
-        labels
-            .iter()
-            .map(|label| app_font(label, size, 400))
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let choice = chatmenu::popup_at(
+    let choice = chatmenu::themed_popup_width(
         h,
-        POINT {
-            x: rect.left,
-            y: rect.bottom + 4,
-        },
-        font,
+        child,
         0,
         (rect.right - rect.left - 4).max(0) as u32,
         |menu| {
             for (i, label) in labels.iter().enumerate() {
                 let marker = if i == selected { "✓" } else { "" };
-                if let Some(&preview) = previews.get(i) {
-                    chatmenu::add_font_row(menu, i + 1, label, marker, preview);
-                } else {
-                    chatmenu::add_row(menu, i + 1, label, marker, false, 0);
-                }
+                chatmenu::add_row(menu, i + 1, label, marker, false, 0);
             }
         },
     );
-    // The menu borrows these fonts while TrackPopupMenu runs.
-    for font in previews.into_iter().filter(|font| *font != 0) {
-        DeleteObject(font);
-    }
     choice.checked_sub(1)
 }
 
@@ -712,7 +685,7 @@ unsafe fn section(h: H, selected: i32) {
         let id = GetDlgCtrlID(child);
         let allowed = match id {
             usage_page::BROWSER | usage_page::SIGN_IN => account_view,
-            usage_page::PANEL => !account_view,
+            usage_page::PANEL | usage_page::HISTORY => !account_view,
             _ => true,
         };
         ShowWindow(
@@ -1419,7 +1392,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         group.set(USAGE_SECTION as isize);
         heading("Usage");
         button("Usage history", usage_page::HISTORY, 216, 73, 130);
-        button("Account analytics", usage_page::WEB, 352, 73, 130);
+        button("OpenAI usage", usage_page::WEB, 352, 73, 130);
         button("Refresh", usage_page::REFRESH, 596, 73, 78);
         let filter = make(
             "EDIT",
@@ -1452,6 +1425,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             226,
         );
         button("Use a RESET", usage_page::REDEEM, 376, 439, 123);
+        button("Preview limit warning", usage_page::PREVIEW_LIMIT, 216, 407, 159);
         button("Sign in to ChatGPT", usage_page::SIGN_IN, 453, 73, 137);
         EnableWindow(GetDlgItem(h, usage_page::REDEEM), 0);
         make(
@@ -1726,6 +1700,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             }
         }
         usage_page::REFRESH
+        | usage_page::PREVIEW_LIMIT
         | usage_page::REDEEM
         | usage_page::WEB
         | usage_page::HISTORY
@@ -1948,12 +1923,16 @@ pub unsafe fn show(w: H, account: &str, catalog: &[Model], draft: &mut Settings)
     pane
 }
 
-pub unsafe fn open_account_analytics(pane: H) {
+pub unsafe fn open_usage(pane: H) {
     navigate(pane, USAGE_SECTION);
+}
+
+pub unsafe fn open_account_analytics(pane: H) {
+    open_usage(pane);
     PostMessageW(
         GetParent(pane),
         usage_page::COMMAND,
-        usage_page::WEB as usize,
+        usage_page::OPEN_OFFICIAL,
         0,
     );
 }
@@ -2026,7 +2005,11 @@ pub unsafe fn layout_usage(pane: H) {
     let account_view = usage_web::active(GetDlgItem(pane, usage_page::BROWSER));
     let caption_width =
         |id, minimum| (appearance::text_width(GetDlgItem(pane, id)) + px(24)).max(px(minimum));
-    let history_width = caption_width(usage_page::HISTORY, 132);
+    let history_width = if account_view {
+        0
+    } else {
+        caption_width(usage_page::HISTORY, 132)
+    };
     let account_width = caption_width(usage_page::WEB, 112);
     let side_width = if account_view {
         caption_width(usage_page::SIGN_IN, 123)
@@ -2084,7 +2067,7 @@ pub unsafe fn layout_usage(pane: H) {
         px(32),
     );
     place(usage_page::HISTORY, left, px(73), history_width, px(32));
-    let account_x = left + history_width + gap;
+    let account_x = left + history_width + if history_width > 0 { gap } else { 0 };
     place(
         usage_page::WEB,
         account_x,
@@ -2124,7 +2107,14 @@ pub unsafe fn layout_usage(pane: H) {
         left,
         px(114) + chart_offset,
         width,
-        (footer - px(138) - chart_offset).max(px(118)),
+        (footer - px(150) - chart_offset).max(px(118)),
+    );
+    place(
+        usage_page::PREVIEW_LIMIT,
+        left,
+        footer - px(32),
+        caption_width(usage_page::PREVIEW_LIMIT, 159),
+        px(26),
     );
     usage_web::resize(GetDlgItem(pane, usage_page::BROWSER));
     place(
@@ -2165,7 +2155,7 @@ const PANE: [u32; 6] = [
     0,
 ];
 pub const TEMPLATE: [u32; 6] = [
-    WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME as u32,
+    WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN,
     0,
     0,
     275 << 16,

@@ -21,6 +21,7 @@ mod options;
 mod order;
 mod paths;
 mod personal;
+mod popup;
 mod question_panel;
 mod questions;
 mod remote;
@@ -83,7 +84,6 @@ const SIDEBAR_SEARCH: usize = 145;
 const SEARCH_TIMER: usize = 91;
 const JUMP_LATEST: usize = 146;
 const REFRESH_CHAT: usize = 147;
-const STEER_STATUS: usize = 148;
 const SIDEBAR_TOGGLE: usize = 149;
 const SIDEBAR_MOTION_TIMER: usize = 0x5349;
 const SIDEBAR_MOTION_MS: u64 = 190;
@@ -197,6 +197,37 @@ fn server_error_label(message: &str, fallback: &'static str) -> &'static str {
         fallback
     }
 }
+const USAGE_LIMIT_NOTICE: u32 = WM_APP + 0x173;
+
+fn usage_limit_popup(owner: H, reset: Option<i64>, preview: bool) -> bool {
+    let mut detail =
+        "Open Usage to see your reset time, available resets, and credit options.".to_owned();
+    if let Some(reset) = reset {
+        detail = format!("{}.\r\n\r\n{detail}", footer::reset_text(Some(reset)));
+    }
+    if preview {
+        detail = format!("Preview with a sample reset time.\r\n\r\n{detail}");
+    }
+    form::confirm_with_title(owner, "Usage limit reached", &detail, "View usage")
+}
+
+fn sample_usage_reset_time() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+        + 86_400
+}
+
+fn usage_limit_error(error: &Value) -> bool {
+    let message = strv(error, "message").to_ascii_lowercase();
+    error["codexErrorInfo"] == "usageLimitExceeded"
+        || error["data"]["codexErrorInfo"] == "usageLimitExceeded"
+        || message.contains("hit your usage limit")
+        || message.contains("reached your usage limit")
+        || message.contains("usage limit reached")
+        || message.contains("usage limit exceeded")
+}
 fn entries(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
@@ -271,6 +302,8 @@ struct History {
     current_work: Vec<ActivityItem>,
     turn_started: Option<std::time::Instant>,
     compacting: bool,
+    reasoning_items: std::collections::HashSet<String>,
+    working_items: std::collections::HashSet<String>,
     async_questions: HashMap<String, Vec<questions::AsyncQuestion>>,
     question_answers: HashMap<String, String>,
     prompt_images: HashMap<String, Vec<Option<std::rc::Rc<images::Thumbnail>>>>,
@@ -371,11 +404,25 @@ impl History {
         self.current_work.clear();
         self.turn_started = Some(std::time::Instant::now());
         self.compacting = false;
+        self.reasoning_items.clear();
+        self.working_items.clear();
     }
     fn start_item(&mut self, item: &Value) {
-        if strv(item, "type") == "contextCompaction" {
-            self.compacting = true;
+        let id = strv(item, "id");
+        match strv(item, "type") {
+            "contextCompaction" => self.compacting = true,
+            "reasoning" => Self::track_item(&mut self.reasoning_items, id),
+            "userMessage" | "" => (),
+            _ => Self::track_item(&mut self.working_items, id),
         }
+    }
+    fn track_item(items: &mut std::collections::HashSet<String>, id: &str) {
+        if !id.is_empty() && !items.contains(id) {
+            items.insert(id.to_owned());
+        }
+    }
+    fn is_thinking(&self) -> bool {
+        !self.reasoning_items.is_empty() && self.working_items.is_empty()
     }
     fn generated_image(&mut self, turn: &str, item: &Value) {
         if strv(item, "type") != "imageGeneration" {
@@ -404,6 +451,9 @@ impl History {
     }
 
     fn live_item(&mut self, item: &Value) {
+        let id = strv(item, "id");
+        self.reasoning_items.remove(id);
+        self.working_items.remove(id);
         if strv(item, "type") == "contextCompaction" {
             self.compacting = false;
         }
@@ -414,6 +464,8 @@ impl History {
     }
     fn complete_turn(&mut self, turn: &Value) {
         self.compacting = false;
+        self.reasoning_items.clear();
+        self.working_items.clear();
         for item in entries(&turn["items"]) {
             self.generated_image(strv(turn, "id"), item);
         }
@@ -606,9 +658,12 @@ impl RunningChat {
                 self.history.begin_turn();
             }
             "item/agentMessage/delta" => {
+                History::track_item(&mut self.history.working_items, strv(params, "itemId"));
                 self.history
                     .update(strv(params, "itemId"), "Codex", strv(params, "delta"), true)
             }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" | "item/reasoning/summaryPartAdded" =>
+                History::track_item(&mut self.history.reasoning_items, strv(params, "itemId")),
             "item/started" => self.history.start_item(&params["item"]),
             "item/completed" => {
                 let turn = params["turnId"].as_str().unwrap_or(&self.turn);
@@ -652,7 +707,8 @@ unsafe fn sidebar_buffering(window: H, enable: bool) -> bool {
 struct App {
     w: H,
     status: H,
-    steer_status: H,
+    status_message: RefCell<String>,
+    steer_feedback: std::cell::Cell<&'static str>,
     progress: std::cell::Cell<Option<(&'static str, usize)>>,
     completed_chats: std::collections::HashSet<String>,
     finished_turns: std::collections::VecDeque<(String, String)>,
@@ -680,6 +736,7 @@ struct App {
     usage: H,
     usage_tip: footer::Tip,
     weekly_meter: (Option<i64>, Option<i64>),
+    usage_limit_notified: bool,
     groups: order::Groups,
     list: H,
     output: H,
@@ -826,8 +883,8 @@ impl App {
             font,
         );
         let usage_tip = footer::Tip::new(w, usage);
+        usage_tip.set_font(input_font);
         let status = control(w, "STATIC", "Connecting…", OWNER_LABEL, STATUS, font);
-        let steer_status = control(w, "STATIC", "", OWNER_LABEL, STEER_STATUS, font);
         let search = control(
             w,
             "EDIT",
@@ -841,6 +898,7 @@ impl App {
         let context = control(w, "STATIC", "", OWNER_LABEL | CONTEXT_NOTIFY, CONTEXT, font);
         appearance::install_hover(context);
         let mut context_tip = footer::Tip::new(w, context);
+        context_tip.set_font(input_font);
         context_tip.update("The model reports context usage after it starts responding.");
         let default_workspace = theme::workflow(|settings| settings.workspace.clone());
         set(project_label, &footer::compact(&default_workspace));
@@ -961,7 +1019,8 @@ impl App {
         let mut app = Self {
             w,
             status,
-            steer_status,
+            status_message: RefCell::new("Connecting…".into()),
+            steer_feedback: std::cell::Cell::new(""),
             progress: std::cell::Cell::new(None),
             completed_chats: std::collections::HashSet::new(),
             finished_turns: Default::default(),
@@ -975,7 +1034,7 @@ impl App {
             settings: None,
             restart_placement: None,
             transcript_actions: Vec::new(),
-            question_panel: question_panel::Panel::new(w, font),
+            question_panel: question_panel::Panel::new(w, input_font),
             sidebar_motion: None,
             deferred_transcript_action: None,
             remote: remote::State::default(),
@@ -989,6 +1048,7 @@ impl App {
             usage,
             usage_tip,
             weekly_meter: (None, None),
+            usage_limit_notified: false,
             groups: order::Groups::load(),
             list,
             output,
@@ -1116,9 +1176,33 @@ impl App {
     }
     fn show_limits(&mut self, v: &Value) {
         let reset = weekly_window(v).and_then(|w| w["resetsAt"].as_i64());
-        self.weekly_meter = (weekly_remaining(v), reset);
+        let remaining = weekly_remaining(v);
+        if remaining.is_none() && self.weekly_meter == (Some(100), None) {
+            return;
+        }
+        self.weekly_meter = (remaining, reset);
         self.usage_tip.update(&footer::reset_text(reset));
         self.update_countdown();
+    }
+    fn reset_usage_meter(&mut self) {
+        self.weekly_meter = (Some(100), None);
+        self.usage_tip.update("Refreshing the weekly reset time");
+        self.update_countdown();
+        self.usage_limit_notified = false;
+        self.pending.retain(|_, pending| !matches!(pending,
+            Pending::Limits
+                | Pending::Usage(_, usage_page::Request::Limits | usage_page::Request::History)
+        ));
+        self.refresh_limits();
+    }
+    fn usage_limit_notice(&mut self) {
+        self.info("Usage limit reached");
+        if self.extra.scheduled_window || self.usage_limit_notified {
+            return;
+        }
+        self.usage_limit_notified = true;
+        self.refresh_limits();
+        unsafe { PostMessageW(self.w, USAGE_LIMIT_NOTICE, 0, 0); }
     }
     fn update_countdown(&self) {
         let (remaining, reset) = self.weekly_meter;
@@ -1154,7 +1238,7 @@ impl App {
         {
             if self.progress.get().map(|(label, _)| label) != Some(label) {
                 self.progress.set(Some((label, 1)));
-                set(self.status, &format!("{label}."));
+                self.set_status_message(&format!("{label}."));
                 unsafe {
                     SetTimer(self.w, PROGRESS_TIMER, 350, None);
                 }
@@ -1166,38 +1250,49 @@ impl App {
                 KillTimer(self.w, PROGRESS_TIMER);
             }
         }
-        set(
-            self.status,
-            if s == "Ready" || s == "completed" {
-                ""
-            } else {
-                s
-            },
-        );
+        self.set_status_message(if s == "Ready" || s == "completed" { "" } else { s });
     }
     fn advance_progress(&self) {
         if let Some((label, dots)) = self.progress.get() {
             let dots = (dots + 1) % 4;
             self.progress.set(Some((label, dots)));
-            set(self.status, &format!("{label}{}", ".".repeat(dots)));
+            self.set_status_message(&format!("{label}{}", ".".repeat(dots)));
         }
     }
     fn show_running_status(&self) {
         self.info(if self.history.compacting {
             "Compacting…"
+        } else if self.busy && self.history.is_thinking() {
+            "Thinking…"
         } else if self.busy {
             "Working…"
         } else {
             "Ready"
         });
     }
-    fn show_steer_feedback(&self, message: &str) {
-        set(self.steer_status, message);
+    fn set_status_message(&self, message: &str) {
+        self.status_message.replace(message.into());
+        self.update_status_text();
+    }
+    fn update_status_text(&self) {
+        let status = self.status_message.borrow();
+        let feedback = self.steer_feedback.get();
+        if feedback.is_empty() {
+            set(self.status, &status);
+        } else if status.is_empty() {
+            set(self.status, feedback);
+        } else {
+            set(self.status, &format!("{status}\t{feedback}"));
+        }
+    }
+    fn show_steer_feedback(&self, message: &'static str) {
+        self.steer_feedback.set(message);
+        self.update_status_text();
         unsafe {
             if message.is_empty() {
                 KillTimer(self.w, STEER_STATUS_TIMER);
             } else {
-                SetTimer(self.w, STEER_STATUS_TIMER, 3000, None);
+                SetTimer(self.w, STEER_STATUS_TIMER, 1800, None);
             }
         }
     }
@@ -1359,8 +1454,7 @@ impl App {
                 (right - 13 - text_left).max(1),
                 32,
             );
-            mv(self.status, text_left, h - 36, (width - 170).max(1), 24);
-            mv(self.steer_status, right - 151, h - 36, 138, 24);
+            mv(self.status, text_left, h - 36, (right - 13 - text_left).max(1), 24);
         }
         let top = TRANSCRIPT_TOP;
         let chip_space = self.attachment_space;
@@ -1883,7 +1977,6 @@ impl App {
         }
         for control in [
             self.status,
-            self.steer_status,
             self.search,
             self.context,
             self.list,
@@ -1895,7 +1988,6 @@ impl App {
         {
             SendMessageW(control, WM_SETFONT, new_font as usize, 1);
         }
-        self.question_panel.set_font(new_font);
         DeleteObject(std::mem::replace(&mut self.font, new_font));
         self.ui_typography = typography;
         true
@@ -2445,7 +2537,7 @@ impl App {
         }
         self.req(Pending::Send, "turn/start", self.turn_params());
         self.scroll_to_end = true;
-        self.info("Thinking…");
+        self.info("Sending…");
     }
 
     fn can_submit_question_answers(&self) -> bool {
@@ -2488,7 +2580,7 @@ impl App {
             }
             self.req(Pending::QuestionResume(reply), "thread/resume", params);
         }
-        self.info("Thinking…");
+        self.info("Sending…");
     }
 
     fn send_question_turn(&mut self, reply: &str) {
@@ -2521,6 +2613,7 @@ impl App {
             self.submit_follow_up(prompt);
             return;
         }
+        self.usage_limit_notified = false;
         self.busy = true;
         if self.selected.is_empty() {
             let cwd = self.workspace.clone();
@@ -2964,7 +3057,14 @@ impl App {
                 return;
             }
             p @ (Pending::Steer(..) | Pending::Queued(_) | Pending::ResumeQueued(_)) => {
+                let limited = usage_limit_error(&m["error"]) && matches!(
+                    &p, Pending::Steer(chat, _) | Pending::Queued(chat) | Pending::ResumeQueued(chat)
+                        if chat == &self.selected
+                );
                 self.follow_up_reply(p, m);
+                if limited {
+                    self.usage_limit_notice();
+                }
                 return;
             }
             _ => {}
@@ -3050,7 +3150,12 @@ impl App {
                 _ => "Request failed",
             };
             let status = server_error_label(strv(&m["error"], "message"), fallback);
-            if (status == "Chat closing" && matches!(p, Pending::Resume))
+            if usage_limit_error(&m["error"])
+                && matches!(p, Pending::Start | Pending::Resume | Pending::Send | Pending::QuestionSend(..))
+            {
+                self.cancel_writer_retry();
+                self.usage_limit_notice();
+            } else if (status == "Chat closing" && matches!(p, Pending::Resume))
                 || (status == "Chat busy" && matches!(p, Pending::Resume | Pending::Send))
             {
                 self.wait_for_writer(status);
@@ -3561,22 +3666,35 @@ impl App {
                 self.rebuild_list();
             }
             "item/agentMessage/delta" => {
+                let was_thinking = self.history.is_thinking();
+                History::track_item(&mut self.history.working_items, strv(p, "itemId"));
                 self.history
                     .update(strv(p, "itemId"), "Codex", strv(p, "delta"), true);
+                if was_thinking {
+                    self.show_running_status();
+                }
                 self.dirty = true;
             }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" | "item/reasoning/summaryPartAdded" => {
+                let was_thinking = self.history.is_thinking();
+                History::track_item(&mut self.history.reasoning_items, strv(p, "itemId"));
+                if was_thinking != self.history.is_thinking() {
+                    self.show_running_status();
+                }
+            }
             "item/started" => {
+                let previous = (self.history.compacting, self.history.is_thinking());
                 self.history.start_item(&p["item"]);
-                if self.history.compacting {
+                if previous != (self.history.compacting, self.history.is_thinking()) {
                     self.show_running_status();
                 }
             }
             "item/completed" => {
-                let was_compacting = self.history.compacting;
+                let previous = (self.history.compacting, self.history.is_thinking());
                 let turn = p["turnId"].as_str().unwrap_or(&self.live_turn);
                 self.history.generated_image(turn, &p["item"]);
                 self.history.live_item(&p["item"]);
-                if was_compacting != self.history.compacting {
+                if previous != (self.history.compacting, self.history.is_thinking()) {
                     self.show_running_status();
                 }
                 self.dirty = true;
@@ -3587,6 +3705,7 @@ impl App {
             }
             "turn/completed" => {
                 self.busy = false;
+                self.show_steer_feedback("");
                 self.live_turn.clear();
                 let t = &p["turn"];
                 self.history.complete_turn(t);
@@ -3612,7 +3731,9 @@ impl App {
                 self.schedule_idle_release();
                 self.update_completion_badge(thread, completed);
                 let why = strv(&t["error"], "message");
-                if self.queued_count() != 0 {
+                if usage_limit_error(&t["error"]) {
+                    self.usage_limit_notice();
+                } else if self.queued_count() != 0 {
                     self.info("Follow-ups paused");
                 } else {
                     self.info(if why.is_empty() {
@@ -3634,6 +3755,7 @@ impl App {
                     });
                 }
             }
+            "error" if usage_limit_error(&p["error"]) && p["willRetry"] != true => self.usage_limit_notice(),
             "error" => self.info(server_error_label(strv(&p["error"], "message"), "Turn failed")),
             _ => {}
         }
@@ -3924,7 +4046,6 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
             0
         }
         WM_TIMER if a == STEER_STATUS_TIMER => {
-            KillTimer(w, STEER_STATUS_TIMER);
             APP.with(|slot| {
                 if let Ok(slot) = slot.try_borrow() {
                     if let Some(app) = slot.as_ref() {
@@ -4153,6 +4274,38 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
             }
             0
         }
+        USAGE_LIMIT_NOTICE => {
+            let preview = a != 0;
+            let context = APP.with(|slot| {
+                let slot = slot.try_borrow().ok()?;
+                let app = slot.as_ref()?;
+                if !preview && !app.usage_limit_notified {
+                    return None;
+                }
+                let owner = app.settings.as_ref().map_or(w, |(pane, ..)| *pane);
+                let reset = match app.weekly_meter {
+                    _ if preview => Some(sample_usage_reset_time()),
+                    (Some(0), reset) => reset,
+                    _ => None,
+                };
+                Some((owner, reset))
+            });
+            if context.is_some_and(|(owner, reset)| usage_limit_popup(owner, reset, preview)) {
+                PostMessageW(w, WM_COMMAND, OPTIONS, 0);
+                PostMessageW(w, options::SHOW_USAGE, 0, 0);
+            }
+            0
+        }
+        options::SHOW_USAGE => {
+            let pane = APP.with(|slot| {
+                let slot = slot.try_borrow().ok()?;
+                slot.as_ref()?.settings.as_ref().map(|(pane, ..)| *pane)
+            });
+            if let Some(pane) = pane {
+                options::open_usage(pane);
+            }
+            0
+        }
         options::ACCOUNT_MANAGE => {
             APP.with(|slot| {
                 if let Ok(mut state) = slot.try_borrow_mut() {
@@ -4288,6 +4441,9 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                         let font = app_font(face, size, 400);
                         if font != 0 {
                             SendMessageW(app.input, WM_SETFONT, font as usize, 1);
+                            app.usage_tip.set_font(font);
+                            app.context_tip.set_font(font);
+                            app.question_panel.set_font(font);
                             DeleteObject(std::mem::replace(&mut app.input_font, font));
                         }
                         if app.refresh_ui_font() {
@@ -4574,8 +4730,13 @@ fn main() {
             );
             return;
         }
+        SetProcessDPIAware();
+        let preview = std::env::args().any(|arg| arg == "--preview-usage-warning");
+        if preview && !usage_limit_popup(0, Some(sample_usage_reset_time()), true) {
+            return;
+        }
         let minimized = std::env::args().any(|arg| arg == "--minimized");
-        let analytics = std::env::args().any(|arg| arg == "--account-analytics");
+        let analytics = preview || std::env::args().any(|arg| arg == "--account-analytics");
         let primary = if remote::host_window() {
             match instance::enter(minimized, analytics) {
                 Ok(Some(primary)) => Some(primary),
@@ -4595,7 +4756,6 @@ fn main() {
         } else {
             None
         };
-        SetProcessDPIAware();
         let instance = GetModuleHandleW(std::ptr::null());
         let class = wide("CodexLiteWindow");
         let mut wc: WNDCLASSW = zeroed();
@@ -4933,6 +5093,94 @@ mod tests {
     }
 
     #[test]
+    fn follow_up_feedback_follows_working_and_expires_independently() {
+        unsafe {
+            let window = make_resume_test_window();
+            let mut app = App::new(window, Server::launch(0).unwrap());
+            theme::test_palette(theme::Settings::default());
+            app.busy = true;
+            app.show_running_status();
+            app.show_steer_feedback("Follow-up sent to the current turn");
+            for _ in 0..4 {
+                let status = text(app.status);
+                assert!(status.starts_with("Working"));
+                assert!(status.ends_with("\tFollow-up sent to the current turn"));
+                app.advance_progress();
+            }
+            APP.with(|slot| *slot.borrow_mut() = Some(app));
+            proc(window, WM_TIMER, STEER_STATUS_TIMER, 0);
+            let app = APP.with(|slot| slot.borrow_mut().take().unwrap());
+            assert!(text(app.status).starts_with("Working"));
+            assert!(!text(app.status).contains("Follow-up sent"));
+            let mut app = app;
+            app.selected = "reasoning-test".into();
+            app.live_turn = "t".into();
+            app.event(json!({"method":"item/started","params":{"threadId":"reasoning-test","item":{"type":"reasoning","id":"r"}}}));
+            assert!(text(app.status).starts_with("Thinking"));
+            app.event(json!({"method":"item/started","params":{"threadId":"reasoning-test","item":{"type":"commandExecution","id":"w"}}}));
+            assert!(text(app.status).starts_with("Working"));
+            app.event(json!({"method":"item/completed","params":{"threadId":"reasoning-test","item":{"type":"commandExecution","id":"w"}}}));
+            assert!(text(app.status).starts_with("Thinking"));
+            app.event(json!({"method":"item/completed","params":{"threadId":"reasoning-test","item":{"type":"reasoning","id":"r"}}}));
+            assert!(text(app.status).starts_with("Working"));
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn dark_sidebar_draws_gray_headings_and_colored_chat_activity() {
+        unsafe {
+            let window = make_resume_test_window();
+            let mut app = App::new(window, Server::launch(0).unwrap());
+            theme::test_palette(theme::Settings::default());
+            app.rows = vec![
+                ("active".into(), "Active chat".into()),
+                ("done".into(), "Finished chat".into()),
+                ("idle".into(), "● Title with a dot".into()),
+            ];
+            app.groups = order::Groups::default();
+            app.groups.closed = [false, false];
+            app.groups.pins.push("active".into());
+            app.selected = "active".into();
+            app.busy = true;
+            app.completed_chats.insert("done".into());
+            app.rebuild_list();
+            let screen = GetDC(window);
+            let memory = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 240, 39);
+            let previous = SelectObject(memory, bitmap);
+            let render = |row, activity| {
+                let index = (0..SendMessageW(app.list, LB_GETCOUNT, 0, 0))
+                    .find(|&i| order::item(app.list, i) == row)
+                    .unwrap();
+                assert_eq!(order::row_data(app.list, index), (row, activity));
+                let draw = DRAWITEMSTRUCT {
+                    CtlType: ODT_LISTBOX, CtlID: LIST as u32, itemID: index as u32,
+                    hwndItem: app.list, hDC: memory,
+                    rcItem: RECT { left: 0, top: 0, right: 240, bottom: 39 },
+                    ..zeroed()
+                };
+                assert_eq!(appearance::draw((&draw as *const DRAWITEMSTRUCT) as isize), 1);
+                GetPixel(memory, 33 + popup::px(app.list, 9) / 2, 19)
+            };
+            let green = 69 | 179 << 8 | 104 << 16;
+            let blue = 79 | 148 << 8 | 242 << 16;
+            assert_eq!(render(0, order::Activity::Working), green);
+            assert_eq!(render(1, order::Activity::Complete), blue);
+            assert!(![green, blue].contains(&render(2, order::Activity::Idle)));
+            for group in [order::PINNED, order::OTHER] {
+                render(group, order::Activity::Idle);
+                assert_eq!(GetTextColor(memory), 0x858585);
+            }
+            SelectObject(memory, previous);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(window, screen);
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
     fn model_picker_stays_stable_until_selected_chat_metadata_arrives() {
         unsafe {
             let w = CreateWindowExW(
@@ -5124,6 +5372,25 @@ mod tests {
                 "threadId":"closing-chat-test","error":{"message":"Server diagnostic with internal details."}
             }}));
             assert_eq!(text(app.status), "Turn failed");
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn usage_reset_updates_footer_before_refresh_and_ignores_old_reads() {
+        unsafe {
+            let window = make_resume_test_window();
+            let mut app = App::new(window, Server::launch(0).unwrap());
+            app.weekly_meter = (Some(0), Some(1_800_000_000));
+            app.pending.insert(501, Pending::Limits);
+            app.pending.insert(502, Pending::Usage(window, usage_page::Request::Limits));
+            app.reset_usage_meter();
+            assert!(text(app.usage).starts_with("100%"));
+            assert!(!app.pending.contains_key(&501) && !app.pending.contains_key(&502));
+            app.show_limits(&Value::Null);
+            assert!(text(app.usage).starts_with("100%"));
+            app.show_limits(&json!({"rateLimits":{"primary":{"windowDurationMins":10080,"usedPercent":3}}}));
+            assert!(text(app.usage).starts_with("97%"));
             DestroyWindow(window);
         }
     }
@@ -7317,12 +7584,10 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 };
                 let heading = bounds(app.heading);
                 let status = bounds(app.status);
-                let steering = bounds(app.steer_status);
                 assert_eq!(heading.left + appearance::COLUMN_LEFT_PADDING, boxes[1].2);
                 assert_eq!(bounds(app.title_edit).left, boxes[1].2);
                 assert_eq!(status.left, boxes[1].2);
-                assert_eq!(steering.right, boxes[1].1 - 12);
-                assert!(status.right < steering.left);
+                assert_eq!(status.right, boxes[1].1 - 12);
                 assert_eq!(bounds(app.btn(PLUS)).left, boxes[1].0 + 3);
                 assert_eq!(bounds(app.btn(TURN_ACTION)).right, boxes[1].1 - 14);
                 let mut far_right = POINT {

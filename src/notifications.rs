@@ -90,8 +90,7 @@ pub unsafe fn tray_event(w: H, message: u32) {
             let mut point: POINT = zeroed();
             GetCursorPos(&mut point);
             SetForegroundWindow(w);
-            let font = SendMessageW(GetDlgItem(w, STATUS as i32), WM_GETFONT, 0, 0);
-            let action = chatmenu::popup_at(w, point, font, TPM_BOTTOMALIGN, 0, |menu| {
+            let action = chatmenu::popup_at(w, point, TPM_BOTTOMALIGN, 0, |menu| {
                 chatmenu::add_row(menu, 1, "Open Codex Lite", "↗", false, 0);
                 chatmenu::add_row(menu, 2, "Quit Codex Lite", "×", false, 0);
             });

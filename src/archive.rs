@@ -77,7 +77,7 @@ impl App {
         let next = page["nextCursor"]
             .as_str()
             .filter(|cursor| !cursor.is_empty());
-        let picked = chatmenu::themed_popup(pane, button, self.font, 0, |menu| {
+        let picked = chatmenu::themed_popup(pane, button, 0, |menu| {
             let heading = if rows.is_empty() {
                 "No archived chats"
             } else {

@@ -16,7 +16,6 @@ const BACK: i32 = 3405;
 const NEXT: i32 = 3406;
 const SKIP: i32 = 3407;
 const KEYBOARD_HINT: i32 = 3408;
-const SS_RIGHT: u32 = 0x0002;
 const TEMPLATE: [u32; 6] = [
     WS_CHILD | WS_CLIPCHILDREN | DS_CONTROL as u32,
     WS_EX_CONTROLPARENT,
@@ -904,43 +903,50 @@ unsafe fn reflow(pane: H) {
     }
     let old = SelectObject(dc, SendMessageW(title, WM_GETFONT, 0, 0));
     let desired_prompt_height = wrapped_size(dc, width - 22, &text(title)) + 6;
+    let mut metrics: TEXTMETRICW = zeroed();
+    GetTextMetricsW(dc, &mut metrics);
+    let header_height = (metrics.tmHeight + 5).max(23);
+    let prompt_top = 10 + header_height + 5;
+    let input_height = (metrics.tmHeight + 8).max(28);
+    let button_height = (metrics.tmHeight + 9).max(28);
+    let button_top = bottom - button_height - 10;
     let prompt_height = desired_prompt_height.clamp(26, bottom / 3);
     let place = |id, x, y, w, h| {
         MoveWindow(GetDlgItem(pane, id), x, y, w, h, 1);
     };
-    place(HEADER, 14, 10, width / 2, 21);
-    place(KEYBOARD_HINT, 14 + width / 2, 10, width - width / 2, 21);
-    place(PROMPT, 14, 34, width, prompt_height);
+    place(HEADER, 14, 10, width / 2, header_height);
+    place(KEYBOARD_HINT, 14 + width / 2, 10, width - width / 2, header_height);
+    place(PROMPT, 14, prompt_top, width, prompt_height);
     ShowScrollBar(
         title,
         SB_VERT,
         (desired_prompt_height > prompt_height) as i32,
     );
-    let list_top = 39 + prompt_height;
+    let list_top = prompt_top + 5 + prompt_height;
     let has_custom =
         GetWindowLongPtrW(GetDlgItem(pane, CUSTOM), GWL_STYLE) & WS_VISIBLE as isize != 0;
-    let custom_y = bottom - 76;
+    let custom_y = button_top - input_height - 8;
     let list_end = if has_custom {
         custom_y - 5
     } else {
-        bottom - 47
+        button_top - 8
     };
     place(CHOICES, 14, list_top, width, (list_end - list_top).max(22));
-    place(CUSTOM, 14, custom_y, width, 27);
-    place(LATER, 14, bottom - 38, 69, 28);
-    place(SKIP, 89, bottom - 38, 68, 28);
+    place(CUSTOM, 14, custom_y, width, input_height);
+    place(LATER, 14, button_top, 69, button_height);
+    place(SKIP, 89, button_top, 68, button_height);
     let back_width = if view(pane).review { 96 } else { 67 };
     place(
         BACK,
         pane_rect.right - 151 - back_width,
-        bottom - 38,
+        button_top,
         back_width,
-        28,
+        button_height,
     );
-    place(NEXT, pane_rect.right - 146, bottom - 38, 132, 28);
+    place(NEXT, pane_rect.right - 146, button_top, 132, button_height);
 
     for (index, (label, details)) in view(pane).rows.iter().enumerate() {
-        let available = width - 58;
+        let available = width - 68;
         let height = ROW_PAD * 2
             + wrapped_size(dc, available, label)
             + if details.is_empty() {
@@ -1033,7 +1039,7 @@ unsafe extern "system" fn procedure(pane: H, message: u32, w: usize, l: isize) -
                 pane,
                 "STATIC",
                 "",
-                options::SS_NOPREFIX,
+                options::SS_NOPREFIX | popup::CENTER,
                 HEADER as usize,
                 font,
             );
@@ -1041,7 +1047,7 @@ unsafe extern "system" fn procedure(pane: H, message: u32, w: usize, l: isize) -
                 pane,
                 "STATIC",
                 "",
-                options::SS_NOPREFIX | SS_RIGHT,
+                options::SS_NOPREFIX | popup::CENTER,
                 KEYBOARD_HINT as usize,
                 font,
             );
@@ -1049,7 +1055,7 @@ unsafe extern "system" fn procedure(pane: H, message: u32, w: usize, l: isize) -
                 pane,
                 "EDIT",
                 "",
-                WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
+                WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | ES_CENTER) as u32,
                 PROMPT as usize,
                 font,
             );
@@ -1069,7 +1075,7 @@ unsafe extern "system" fn procedure(pane: H, message: u32, w: usize, l: isize) -
                 pane,
                 "EDIT",
                 "",
-                WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+                WS_TABSTOP | WS_BORDER | (ES_AUTOHSCROLL | ES_CENTER) as u32,
                 CUSTOM as usize,
                 font,
             );
