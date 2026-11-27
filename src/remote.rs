@@ -15,6 +15,8 @@ pub const OTHER: usize = 2276;
 pub const SSH: usize = 2277;
 pub const KEEP_AWAKE: usize = 2278;
 pub const QR: i32 = 2279;
+pub(super) const PAIRING_CONFLICT_HELP: &str =
+    "If official Codex is hosting Remote on this PC, turn it off there. Lite will retry using the existing pairing.";
 
 pub(super) fn host_window() -> bool {
     static HOST: OnceLock<bool> = OnceLock::new();
@@ -351,7 +353,7 @@ impl App {
             } else if !remote.detail.is_empty() {
                 remote.detail.clone()
             } else if matches!(remote.status, Status::Errored) {
-                "If official Codex is hosting Remote on this PC, turn it off there. Lite will retry using the existing pairing.".into()
+                PAIRING_CONFLICT_HELP.into()
             } else {
                 "Pair a phone or computer to use Codex Lite remotely. Keep Lite open and this PC awake.".into()
             };

@@ -1594,31 +1594,31 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         button("Refresh status", remote::REFRESH as i32, 377, 211, 143);
         button("Pair a device", remote::PAIR as i32, 216, 249, 153);
         button("Paired devices", remote::DEVICES as i32, 377, 249, 143);
-        make("STATIC", "", SS_NOPREFIX, remote::DETAIL, 216, 285, 306, 55);
-        make("STATIC", "", SS_OWNERDRAW, remote::QR, 536, 251, 138, 146);
+        make("STATIC", "", SS_NOPREFIX, remote::DETAIL, 216, 285, 312, 75);
+        make("STATIC", "", SS_OWNERDRAW, remote::QR, 536, 212, 138, 146);
         button_at(
             "Control other devices in Codex ↗",
             remote::OTHER as i32,
             216,
-            343,
-            300,
-            26,
+            365,
+            240,
+            30,
         );
         button_at(
             "SSH connections in Codex ↗",
             remote::SSH as i32,
-            216,
-            373,
-            300,
-            26,
+            464,
+            365,
+            210,
+            30,
         );
         button_at(
             "Keep PC awake while hosting: Off",
             remote::KEEP_AWAKE as i32,
             216,
-            403,
+            401,
             300,
-            26,
+            30,
         );
         group.set(USAGE_SECTION as isize);
         heading(if antigravity::requested() { "Antigravity Usage" } else { "Usage" });
@@ -2514,6 +2514,24 @@ mod tests {
             assert_eq!(text(GetDlgItem(h, IDCANCEL)), "Back");
             layout_usage(h);
             let scale = GetPropW(h, wide(SCALE_PROPERTY).as_ptr()) as i32;
+            let detail = GetDlgItem(h, remote::DETAIL);
+            let mut detail_area: RECT = zeroed();
+            GetClientRect(detail, &mut detail_area);
+            let mut measured = detail_area;
+            let dc = GetDC(detail);
+            let font = app_font(UI_FONT, 18 * scale / 96, 400);
+            let previous = SelectObject(dc, font);
+            DrawTextW(
+                dc,
+                wide(remote::PAIRING_CONFLICT_HELP).as_ptr(),
+                -1,
+                &mut measured,
+                DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+            );
+            SelectObject(dc, previous);
+            DeleteObject(font);
+            ReleaseDC(detail, dc);
+            assert!(measured.bottom > 0 && measured.bottom <= detail_area.bottom);
             let mut back: RECT = zeroed();
             GetWindowRect(GetDlgItem(h, IDCANCEL), &mut back);
             MapWindowPoints(0, h, (&mut back as *mut RECT).cast(), 2);

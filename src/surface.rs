@@ -766,7 +766,7 @@ impl ReadingPosition {
         }
     }
 }
-const ROUND_PROMPTS: &str = "CodexLiteRoundPrompts";
+const PROMPT_WIDTH: &str = "CodexLitePromptWidth";
 const CODE_BUTTONS: &str = "CodexLiteCodeButtons";
 const REPLY_BUTTONS: &str = "CodexLiteReplyButtons";
 
@@ -840,17 +840,21 @@ unsafe fn paint_code_buttons(edit: H, dc: HDC, client: RECT) {
     }
 }
 
-pub unsafe fn prompt_rounding(edit: H, enabled: bool) {
-    let key = wide(ROUND_PROMPTS);
-    if enabled {
-        SetPropW(edit, key.as_ptr(), 1);
+pub unsafe fn set_prompt_width(edit: H, width: Option<i32>) {
+    let key = wide(PROMPT_WIDTH);
+    if let Some(width) = width {
+        SetPropW(edit, key.as_ptr(), width as isize);
     } else {
         RemovePropW(edit, key.as_ptr());
         PROMPT_ROWS.with(|rows| rows.borrow_mut().take());
     }
 }
 unsafe fn rounds_prompts(edit: H) -> bool {
-    GetPropW(edit, wide(ROUND_PROMPTS).as_ptr()) != 0
+    prompt_width(edit) > 0
+}
+
+unsafe fn prompt_width(edit: H) -> i32 {
+    GetPropW(edit, wide(PROMPT_WIDTH).as_ptr()) as i32
 }
 
 fn bitmap_color(color: u32) -> u32 {
@@ -991,7 +995,8 @@ unsafe fn composite(edit: H, target: H, dc: HDC) {
     if dc == 0 || w <= 0 || h <= 0 {
         return;
     }
-    let rounded = rounds_prompts(edit);
+    let rendered_width = prompt_width(edit);
+    let rounded = rendered_width > 0;
     let wallpaper = theme::has_background();
     if !rounded && !wallpaper {
         SendMessageW(edit, PRINT_TEXT, dc as usize, 0);
@@ -1030,12 +1035,14 @@ unsafe fn composite(edit: H, target: H, dc: HDC) {
             GdiFlush();
             let mut format: RECT = zeroed();
             SendMessageW(edit, EM_GETRECT, 0, (&mut format as *mut RECT) as isize);
+            // The RTF keeps its explicit table width until the document is rebuilt.
+            let prompt_edge = (format.left + rendered_width).clamp(0, w) as usize;
             let pixels = std::slice::from_raw_parts_mut(raw.cast::<u32>(), w as usize * h as usize);
             let bounds = round_prompt_pixels(
                 pixels,
                 w as usize,
                 h as usize,
-                format.right.max(0) as usize,
+                prompt_edge,
                 bitmap_color(theme::color(appearance::COMPOSER)),
                 bitmap_color(theme::color(appearance::CANVAS)),
             );

@@ -175,7 +175,7 @@ impl App {
                     }
                 } else if self.selected == id && self.busy {
                     self.show_running_status();
-                    self.show_steer_feedback("Follow-up sent to the current turn");
+                    self.show_steer_feedback(FOLLOW_UP_SENT);
                 }
             }
             Pending::Queued(id) => {
