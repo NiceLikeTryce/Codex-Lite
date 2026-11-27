@@ -2038,6 +2038,17 @@ pub unsafe fn draw(b: isize) -> isize {
             }
         }
         bounds.right -= 7;
+        if let Some(split) = label.iter().position(|&unit| unit == b'\n' as u16) {
+            let old = SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0));
+            SetBkMode(dc, TRANSPARENT as i32);
+            let middle = (bounds.top + bounds.bottom) / 2;
+            let style = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+            DrawTextW(dc, label.as_ptr(), split as i32, &mut RECT { bottom: middle, ..bounds }, style);
+            SetTextColor(dc, highlight_color(NAV, 68));
+            DrawTextW(dc, label[split + 1..].as_ptr(), -1, &mut RECT { top: middle, ..bounds }, style);
+            SelectObject(dc, old);
+            return 1;
+        }
         flags = DT_LEFT;
     } else if id == SIDEBAR_NEW_CHAT {
         backdrop(dc, rect, item.hwndItem, true);

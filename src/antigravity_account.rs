@@ -6,9 +6,20 @@ use std::{
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
+use windows_sys::{
+    core::PCWSTR,
+    Win32::{
+        Foundation::{ERROR_NOT_FOUND, HWND},
+        Security::Credentials::{CredDeleteW, CredFree, CredReadW, CRED_TYPE_GENERIC},
+        UI::WindowsAndMessaging::*,
+    },
+};
 
 const NO_WINDOW: u32 = 0x08000000;
 const NEW_CONSOLE: u32 = 0x00000010;
+const CREDENTIAL_TARGET: PCWSTR = windows_sys::w!("gemini:antigravity");
+const WINDOW_MARKER: PCWSTR = windows_sys::w!("CodexLiteAntigravity");
+pub const DISCONNECT: u32 = WM_APP + 117;
 
 pub enum Usage {
     Quotas(String),
@@ -94,12 +105,69 @@ pub fn check_usage() -> Receiver<Usage> {
     receive
 }
 
-pub fn sign_out() -> io::Result<Child> {
-    // The provider's interactive /logout handles credential cleanup and account selection.
-    Command::new(antigravity::executable()?)
-        .args(["-i", "/logout"])
-        .creation_flags(NEW_CONSOLE)
-        .spawn()
+pub fn cached_sign_in() -> Option<bool> {
+    unsafe {
+        let mut entry = std::ptr::null_mut();
+        if CredReadW(CREDENTIAL_TARGET, CRED_TYPE_GENERIC, 0, &mut entry) != 0 {
+            CredFree(entry.cast());
+            Some(true)
+        } else {
+            (io::Error::last_os_error().raw_os_error() == Some(ERROR_NOT_FOUND as i32))
+                .then_some(false)
+        }
+    }
+}
+
+pub unsafe fn register_window(window: HWND) {
+    SetPropW(window, WINDOW_MARKER, 1);
+}
+
+pub fn sign_out() -> io::Result<()> {
+    unsafe {
+        let mut window = 0;
+        loop {
+            window = FindWindowExW(
+                0,
+                window,
+                windows_sys::w!("CodexLiteWindow"),
+                std::ptr::null(),
+            );
+            if window == 0 {
+                break;
+            }
+            // Stop active ACP processes before clearing shared credentials they may refresh.
+            if GetPropW(window, WINDOW_MARKER) != 0 {
+                let mut disconnected = 0;
+                let delivered = SendMessageTimeoutW(
+                    window,
+                    DISCONNECT,
+                    0,
+                    0,
+                    SMTO_BLOCK | SMTO_ABORTIFHUNG,
+                    1000,
+                    &mut disconnected,
+                );
+                if (delivered == 0 || disconnected != 1) && IsWindow(window) != 0 {
+                    return Err(io::Error::other(
+                        "Could not disconnect an Antigravity window. Try again.",
+                    ));
+                }
+            }
+        }
+        remove_credential(CREDENTIAL_TARGET).map(|_| ())
+    }
+}
+
+unsafe fn remove_credential(target: PCWSTR) -> io::Result<bool> {
+    if CredDeleteW(target, CRED_TYPE_GENERIC, 0) != 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
 }
 
 pub fn open_usage() -> io::Result<Child> {
@@ -194,6 +262,44 @@ impl Drop for Login {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sign_out_removes_only_the_requested_windows_credential() {
+        use windows_sys::Win32::Security::Credentials::{
+            CredWriteW, CREDENTIALW, CRED_PERSIST_SESSION,
+        };
+
+        let id = unsafe { windows::Win32::System::Com::CoCreateGuid() }.unwrap();
+        let mut target = crate::wide(&format!("CodexLite-signout-test-{id:?}"));
+        let mut sentinel = crate::wide(&format!("CodexLite-signout-control-{id:?}"));
+        let store_fixture = |name: &mut [u16]| unsafe {
+            let mut fixture = *b"fixture";
+            let mut credential: CREDENTIALW = std::mem::zeroed();
+            credential.Type = CRED_TYPE_GENERIC;
+            credential.TargetName = name.as_mut_ptr();
+            credential.Persist = CRED_PERSIST_SESSION;
+            credential.CredentialBlob = fixture.as_mut_ptr();
+            credential.CredentialBlobSize = fixture.len() as u32;
+            assert_ne!(
+                CredWriteW(&credential, 0),
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
+        };
+        store_fixture(&mut target);
+        store_fixture(&mut sentinel);
+        let (first, second, control) = unsafe {
+            (
+                remove_credential(target.as_ptr()),
+                remove_credential(target.as_ptr()),
+                remove_credential(sentinel.as_ptr()),
+            )
+        };
+        assert!(first.unwrap());
+        assert!(!second.unwrap());
+        assert!(control.unwrap());
+    }
 
     #[test]
     fn oauth_link_requires_google_authorization_endpoint() {

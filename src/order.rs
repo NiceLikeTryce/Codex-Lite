@@ -56,6 +56,11 @@ const FIRST_PROJECT: isize = -4;
 const WORKING: isize = 1 << (isize::BITS - 2);
 const COMPLETE: isize = 1 << (isize::BITS - 3);
 const ACTIVITY_MASK: isize = WORKING | COMPLETE;
+const SEARCH_HIT: isize = 1 << (isize::BITS - 4);
+
+pub fn search_hit_index(row: isize) -> Option<usize> {
+    (row >= 0 && row & SEARCH_HIT != 0).then(|| (row & !SEARCH_HIT) as usize)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Activity {
@@ -330,12 +335,14 @@ impl App {
     fn rebuild_sidebar(&self, focus: Option<isize>, structural: bool) {
         unsafe {
             let top = SendMessageW(self.list, LB_GETTOPINDEX, 0, 0);
+            let query = text(self.search).trim().to_lowercase();
             let visible = GetWindowLongPtrW(self.list, GWL_STYLE) & WS_VISIBLE as isize != 0;
             scrollbar::begin_update(self.list, structural);
             if visible {
                 SendMessageW(self.list, WM_SETREDRAW, 0, 0);
             }
             SendMessageW(self.list, LB_RESETCONTENT, 0, 0);
+            SendMessageW(self.list, LB_SETITEMHEIGHT, 0, if query.is_empty() { 39 } else { 48 });
             let add = |name: &str, data: isize| {
                 let i = SendMessageW(self.list, LB_ADDSTRING, 0, wide(name).as_ptr() as isize);
                 SendMessageW(self.list, LB_SETITEMDATA, i as usize, data);
@@ -349,12 +356,13 @@ impl App {
                 } else {
                     0
                 };
-                let i = add(title, index as isize | status);
-                if id == self.selected {
+                let display = self.remote_matches.get(id).filter(|snippet| !snippet.is_empty())
+                    .filter(|_| !query.is_empty()).map(|snippet| format!("{title}\n{snippet}"));
+                let i = add(display.as_deref().unwrap_or(title), index as isize | status);
+                if id == self.selected && query.is_empty() {
                     SendMessageW(self.list, LB_SETCURSEL, i as usize, 0);
                 }
             };
-            let query = text(self.search).trim().to_lowercase();
             if !query.is_empty() {
                 let mut count = 0;
                 for (index, (id, title)) in self.rows.iter().enumerate() {
@@ -365,10 +373,15 @@ impl App {
                         .is_some_and(|project| project.to_lowercase().contains(&query));
                     if title.to_lowercase().contains(&query)
                         || project_matches
-                        || self.remote_matches.contains(id)
+                        || self.remote_matches.contains_key(id)
                     {
                         add_chat(index, id, title);
                         count += 1;
+                        if id == &self.selected {
+                            for (index, hit) in self.search_occurrences.iter().enumerate() {
+                                add(&format!("  {}", hit.snippet), SEARCH_HIT | index as isize);
+                            }
+                        }
                     }
                 }
                 if count == 0 {

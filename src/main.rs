@@ -5,6 +5,7 @@ mod antigravity_account;
 mod archive;
 mod browser;
 mod chatmenu;
+mod chat_search;
 mod document;
 mod completion;
 mod editor;
@@ -614,6 +615,8 @@ enum Pending {
     List(bool),
     SidebarProjects,
     SidebarSearch(String),
+    SearchOccurrences(String, String, u64),
+    SearchHistory(String, u64),
     Read(String, u64, bool),
     Turns(String, u64, bool),
     Rename(String, String),
@@ -736,7 +739,9 @@ struct App {
     search: H,
     project_names: HashMap<String, String>,
     chat_projects: HashMap<String, String>,
-    remote_matches: std::collections::HashSet<String>,
+    remote_matches: HashMap<String, String>,
+    search_occurrences: Vec<chat_search::Hit>,
+    search_jump: Option<chat_search::Hit>,
     attachment_space: i32,
     composer_height: i32,
     usage: H,
@@ -1050,6 +1055,8 @@ impl App {
             project_names: HashMap::new(),
             chat_projects: HashMap::new(),
             remote_matches: Default::default(),
+            search_occurrences: Vec::new(),
+            search_jump: None,
             attachment_space: 0,
             composer_height: Self::composer_min_height(),
             usage,
@@ -2216,6 +2223,7 @@ impl App {
             self.dirty = true;
         }
         self.info("Ready");
+        self.prepare_search_jump(true);
         if let Some(prompt) = self.run_schedule.take() {
             set(self.input, &prompt);
             self.send();
@@ -2353,6 +2361,8 @@ impl App {
         }
         self.cancel_writer_retry();
         self.show_steer_feedback("");
+        self.search_jump = None;
+        self.search_occurrences.clear();
         unsafe { browser::close(); self.layout(); }
         self.initial_list = false;
         self.history_epoch = self.history_epoch.wrapping_add(1);
@@ -2843,6 +2853,7 @@ impl App {
                         self.output,
                         &self.history,
                         Path::new(&self.workspace),
+                        self.search_jump.as_ref().map(|hit| hit.item.as_str()),
                     );
                     self.transcript_actions = transcript.actions;
                     (
@@ -2940,6 +2951,11 @@ impl App {
                     InvalidateRect(self.w, std::ptr::null(), 0);
                 }
                 surface::sync(self.output);
+                if let Some(hit) = &self.search_jump {
+                    if document::reveal_search_hit(self.output, text(self.search).trim(), hit.occurrence) {
+                        self.search_jump = None;
+                    }
+                }
                 InvalidateRect(self.output, std::ptr::null(), 0);
                 if let Some((motion, previous)) = scrolling {
                     surface::resume_after_render(self.output, motion, previous);
@@ -2982,6 +2998,8 @@ impl App {
             }
             SIDEBAR_SEARCH if notify == EN_CHANGE => {
                 self.remote_matches.clear();
+                self.search_occurrences.clear();
+                self.search_jump = None;
                 self.rebuild_list();
                 unsafe {
                     self.layout();
@@ -3034,11 +3052,7 @@ impl App {
             {
                 let i = unsafe { SendMessageW(self.list, LB_GETCURSEL, 0, 0) };
                 if i >= 0 {
-                    if let Some((id, _)) =
-                        self.rows.get(unsafe { order::item(self.list, i) } as usize)
-                    {
-                        self.select(id.clone());
-                    }
+                    self.open_sidebar_hit(unsafe { order::item(self.list, i) });
                 }
             }
             DIFF => {
@@ -3097,6 +3111,32 @@ impl App {
             }
             Pending::Unarchived(pane) => {
                 unsafe { self.unarchive_reply(pane, m) };
+                return;
+            }
+            Pending::SearchOccurrences(chat, query, epoch) => {
+                if chat == self.selected && epoch == self.history_epoch
+                    && text(self.search).trim() == query
+                {
+                    self.search_occurrences = chat_search::hits(&m["result"]);
+                    let hit = self.search_occurrences.iter().find(|hit| {
+                        self.remote_matches.get(&chat).is_some_and(|snippet| *snippet == hit.snippet)
+                    }).or_else(|| self.search_occurrences.first()).cloned();
+                    if let Some(hit) = hit {
+                        self.jump_to_search_hit(hit);
+                    }
+                    self.rebuild_list();
+                    unsafe { self.resize_sidebar_list(); }
+                }
+                return;
+            }
+            Pending::SearchHistory(chat, epoch) => {
+                if chat == self.selected && epoch == self.history_epoch && self.search_jump.is_some() {
+                    if m["error"].is_null() {
+                        self.load_search_history(&m["result"]["thread"]);
+                    } else {
+                        self.prepare_search_jump(false);
+                    }
+                }
                 return;
             }
             Pending::Usage(pane, request) => {
@@ -3357,7 +3397,7 @@ impl App {
                     let thread = &result["thread"];
                     let id = strv(thread, "id");
                     if !id.is_empty() {
-                        self.remote_matches.insert(id.to_owned());
+                        self.remote_matches.insert(id.to_owned(), chat_search::excerpt(strv(result, "snippet")));
                         self.capture_project(thread);
                         if !self.rows.iter().any(|row| row.0 == id) {
                             self.rows.push((id.to_owned(), label(thread)));
@@ -3374,7 +3414,7 @@ impl App {
                     let retained: Vec<_> = self
                         .rows
                         .iter()
-                        .filter(|(id, _)| self.chat_running(id) || self.remote_matches.contains(id))
+                        .filter(|(id, _)| self.chat_running(id) || self.remote_matches.contains_key(id))
                         .cloned()
                         .collect();
                     self.rows = retained;
@@ -3956,6 +3996,12 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
         return result;
     }
     match m {
+        antigravity_account::DISCONNECT => APP.with(|slot| {
+            slot.try_borrow_mut()
+                .ok()
+                .and_then(|mut slot| slot.as_mut().map(|app| app.server.disconnect_antigravity().is_ok()))
+                .unwrap_or(false) as isize
+        }),
         instance::ACTIVATE => {
             notifications::restore(w);
             if a != 0 {
@@ -4971,6 +5017,9 @@ fn main() {
         );
         let interactive = !app.extra.scheduled_window;
         APP.with(|a| *a.borrow_mut() = Some(app));
+        if agy {
+            antigravity_account::register_window(w);
+        }
         SetTimer(w, 67, 300000, None);
         let restart_placement = std::env::args()
             .skip_while(|arg| arg != "--restart-placement")
@@ -5096,6 +5145,20 @@ fn main() {
                     if let Some(a) = s.borrow_mut().as_mut() {
                         a.finish_title(true);
                         SetFocus(a.input);
+                    }
+                });
+                continue;
+            }
+            if m.message == WM_KEYDOWN
+                && m.wParam == VK_RETURN as usize
+                && GetDlgCtrlID(m.hwnd) as usize == SIDEBAR_SEARCH
+            {
+                APP.with(|slot| {
+                    if let Some(app) = slot.borrow_mut().as_mut() {
+                        if !app.starting_turn() && !text(app.search).trim().is_empty() {
+                            app.open_sidebar_hit(order::item(app.list, 0));
+                            app.render();
+                        }
                     }
                 });
                 continue;
@@ -5720,6 +5783,33 @@ mod tests {
 
     unsafe fn transcript_position(edit: H, needle: &str) -> POINT {
         character_position(edit, transcript_index(edit, needle))
+    }
+
+    #[test]
+    fn search_jumps_to_the_requested_occurrence_in_the_requested_message() {
+        unsafe {
+            let window = make_resume_test_window();
+            let mut app = App::new(window, Server::launch(0).unwrap());
+            app.layout();
+            let first = "Earlier message mentions sample.";
+            let target = "First sample in this reply, then the second sample.";
+            app.history.update("earlier", "You", first, false);
+            app.history.update("target", "Codex", target, false);
+            set(app.search, "sample");
+            app.jump_to_search_hit(chat_search::Hit {
+                item: "target".into(),
+                snippet: target.into(),
+                occurrence: 1,
+            });
+            app.render();
+            assert!(app.search_jump.is_none());
+            let mut start = 0u32;
+            let mut end = 0u32;
+            SendMessageW(app.output, EM_GETSEL, (&mut start as *mut u32) as usize, (&mut end as *mut u32) as isize);
+            let expected = transcript_index(app.output, "the second sample") as u32 + "the second ".len() as u32;
+            assert_eq!((start, end), (expected, expected + 6));
+            DestroyWindow(window);
+        }
     }
 
     #[test]
@@ -6526,7 +6616,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 document::Action::OpenLink(url) if url == "https://example.com/guide_(windows)"
             ));
             let rendered =
-                document::transcript(app.output, &app.history, Path::new(&app.workspace));
+                document::transcript(app.output, &app.history, Path::new(&app.workspace), None);
             assert!(rendered.rtf.contains(r"\fldrslt \cf11\ul the guide"));
             let code_label = transcript_position(app.output, "rust");
             assert!(!collapsed.contains("Copy") && !collapsed.contains("Save"));

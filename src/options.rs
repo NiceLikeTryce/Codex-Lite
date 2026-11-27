@@ -42,7 +42,6 @@ struct AntigravityAccount {
     sent_code: bool,
     signed_in: bool,
     usage: Option<std::sync::mpsc::Receiver<antigravity_account::Usage>>,
-    logout: Option<std::process::Child>,
 }
 
 unsafe fn antigravity_state(h: H) -> *mut AntigravityAccount {
@@ -53,10 +52,13 @@ unsafe fn refresh_antigravity(h: H) {
     let Some(account) = antigravity_state(h).as_mut() else {
         return;
     };
-    if account.usage.is_none() && account.logout.is_none() {
+    if account.usage.is_none() {
+        if let Some(signed_in) = antigravity_account::cached_sign_in() {
+            account.signed_in = signed_in;
+        }
         account.usage = Some(antigravity_account::check_usage());
         set(GetDlgItem(h, ANTIGRAVITY_USAGE), "Loading Antigravity quotas…");
-        if account.login.is_none() {
+        if account.login.is_none() && !account.signed_in {
             EnableWindow(GetDlgItem(h, ANTIGRAVITY_SIGN_IN), 0);
             EnableWindow(GetDlgItem(h, ANTIGRAVITY_GET_CODE), 0);
         }
@@ -65,7 +67,6 @@ unsafe fn refresh_antigravity(h: H) {
 }
 
 unsafe fn poll_antigravity(h: H) {
-    use antigravity_account::Usage;
     use std::sync::mpsc::TryRecvError;
 
     let Some(account) = antigravity_state(h).as_mut() else {
@@ -95,20 +96,11 @@ unsafe fn poll_antigravity(h: H) {
             }
         }
     }
-    if let Some(process) = account.logout.as_mut() {
-        if !matches!(process.try_wait(), Ok(None)) {
-            account.logout = None;
-            refresh = true;
-            message = Some("Checking Antigravity sign-in…");
-        }
-    }
     if let Some(usage) = account.usage.as_ref() {
         match usage.try_recv() {
             Ok(usage) => {
-                match &usage {
-                    Usage::Quotas(_) => account.signed_in = true,
-                    Usage::SignedOut => account.signed_in = false,
-                    Usage::Unavailable(_) => {}
+                if let Some(signed_in) = antigravity_account::cached_sign_in() {
+                    account.signed_in = signed_in;
                 }
                 set(GetDlgItem(h, ANTIGRAVITY_USAGE), usage.message());
                 account.usage = None;
@@ -120,7 +112,7 @@ unsafe fn poll_antigravity(h: H) {
             Err(TryRecvError::Empty) => {}
         }
     }
-    let pending = account.login.is_some() || account.logout.is_some();
+    let pending = account.login.is_some();
     let ready = account.url.is_some() && !account.sent_code;
     let checking = account.usage.is_some() && account.login.is_none();
     let label = if account.signed_in { "Sign out of Antigravity" } else { "Sign in to Antigravity" };
@@ -128,10 +120,10 @@ unsafe fn poll_antigravity(h: H) {
     if text(button) != label {
         set(button, label);
     }
-    EnableWindow(button, (!pending && !checking) as i32);
+    EnableWindow(button, (!pending && (!checking || account.signed_in)) as i32);
     EnableWindow(
         GetDlgItem(h, ANTIGRAVITY_GET_CODE),
-        (!account.signed_in && !account.sent_code && !checking && account.logout.is_none()) as i32,
+        (!account.signed_in && !account.sent_code && !checking) as i32,
     );
     EnableWindow(GetDlgItem(h, ANTIGRAVITY_ENTER_CODE), ready as i32);
     if !pending && account.usage.is_none() {
@@ -169,10 +161,11 @@ unsafe fn antigravity_command(h: H, id: i32) {
         }
         ANTIGRAVITY_OPEN_USAGE => antigravity_account::open_usage().map(|_| ()),
         ANTIGRAVITY_SIGN_IN if state.signed_in => {
-            antigravity_account::sign_out().map(|process| {
-                state.logout = Some(process);
+            antigravity_account::sign_out().map(|()| {
+                state.signed_in = false;
                 state.usage = None;
-                set(GetDlgItem(h, ANTIGRAVITY_STATUS), "Finish signing out in the Antigravity window.");
+                set(GetDlgItem(h, ANTIGRAVITY_STATUS), "Signed out of Antigravity.");
+                set(GetDlgItem(h, ANTIGRAVITY_USAGE), antigravity_account::Usage::SignedOut.message());
             })
         }
         ANTIGRAVITY_SIGN_IN | ANTIGRAVITY_GET_CODE => {
@@ -216,7 +209,7 @@ unsafe fn antigravity_command(h: H, id: i32) {
         Ok(()) => {
             poll_antigravity(h);
             if let Some(account) = antigravity_state(h).as_ref() {
-                if account.login.is_some() || account.logout.is_some() || account.usage.is_some() {
+                if account.login.is_some() || account.usage.is_some() {
                     SetTimer(h, ANTIGRAVITY_TIMER, 150, None);
                 }
             }
@@ -1099,7 +1092,10 @@ unsafe fn sync(h: H, s: &Settings) {
 unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
     if m == WM_INITDIALOG {
         SetWindowLongPtrW(h, GWLP_USERDATA, l);
-        let antigravity = Box::into_raw(Box::<AntigravityAccount>::default());
+        let antigravity = Box::into_raw(Box::new(AntigravityAccount {
+            signed_in: !cfg!(test) && antigravity_account::cached_sign_in().unwrap_or(false),
+            ..Default::default()
+        }));
         if SetPropW(h, wide(ANTIGRAVITY_ACCOUNT).as_ptr(), antigravity as isize) == 0 {
             drop(Box::from_raw(antigravity));
         }

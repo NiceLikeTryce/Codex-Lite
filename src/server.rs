@@ -137,6 +137,17 @@ impl Server {
         self.input.clone()
     }
 
+    pub fn disconnect_antigravity(&mut self) -> io::Result<()> {
+        if !self.antigravity {
+            return Err(io::Error::other("This window is using Codex."));
+        }
+        if self.child.try_wait()?.is_none() {
+            self.child.kill()?;
+        }
+        self.input.take();
+        Ok(())
+    }
+
     pub fn release_remote_for_exit(&self) {
         if self.antigravity {
             return;

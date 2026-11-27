@@ -153,6 +153,39 @@ fn option_values(option: &Value) -> impl Iterator<Item = &Value> {
     })
 }
 
+fn search_messages(turns: &Value, query: &str, limit: usize) -> Vec<Value> {
+    let mut hits = Vec::new();
+    if query.is_empty() {
+        return hits;
+    }
+    for item in entries(turns).flat_map(|turn| entries(&turn["items"])) {
+        let body = match strv(item, "type") {
+            "agentMessage" => strv(item, "text").to_owned(),
+            "userMessage" => entries(&item["content"])
+                .filter(|part| part["type"] == "text")
+                .map(|part| strv(part, "text"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => continue,
+        };
+        for (at, _) in body.to_lowercase().match_indices(query) {
+            let start = body.floor_char_boundary(at.saturating_sub(55).min(body.len()));
+            let end = body.ceil_char_boundary((at + query.len() + 75).min(body.len()));
+            let snippet = format!(
+                "{}{}{}",
+                if start == 0 { "" } else { "…" },
+                &body[start..end],
+                if end == body.len() { "" } else { "…" }
+            );
+            hits.push(json!({"itemId":item["id"],"snippet":snippet}));
+            if hits.len() == limit {
+                return hits;
+            }
+        }
+    }
+    hits
+}
+
 impl Adapter {
     fn new(path: PathBuf) -> Self {
         Self {
@@ -282,6 +315,25 @@ impl Adapter {
                 let mut rows: Vec<_> = self.sessions.keys().map(|session| self.thread(session, false)).collect();
                 rows.sort_by_key(|row| strv(row, "name").to_ascii_lowercase());
                 self.reply(id, json!({"data":rows}));
+            }
+            "thread/search" => {
+                let query = strv(p, "searchTerm").trim().to_lowercase();
+                let limit = p["limit"].as_u64().unwrap_or(60).clamp(1, 100) as usize;
+                let mut rows: Vec<_> = self.sessions.iter().filter_map(|(session, record)| {
+                    let matches = search_messages(&record["turns"], &query, 1);
+                    let snippet = matches.first().map(|value| strv(value, "snippet"));
+                    (snippet.is_some() || strv(record, "title").to_lowercase().contains(&query))
+                        .then(|| json!({"thread":self.thread(session, false),"snippet":snippet.unwrap_or("")}))
+                }).collect();
+                rows.sort_by_key(|row| strv(&row["thread"], "name").to_lowercase());
+                rows.truncate(limit);
+                self.reply(id, json!({"data":rows}));
+            }
+            "thread/searchOccurrences" if self.sessions.contains_key(session) => {
+                let query = strv(p, "searchTerm").trim().to_lowercase();
+                let limit = p["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
+                let hits = search_messages(&self.sessions[session]["turns"], &query, limit);
+                self.reply(id, json!({"data":hits}));
             }
             "thread/start" => {
                 let cwd = strv(p, "cwd").to_owned();

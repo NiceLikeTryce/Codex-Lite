@@ -110,6 +110,8 @@ const IMAGE_END: u16 = 0xe015;
 const CODE_COPY_MARKER: u16 = 0xe016;
 const CODE_SAVE_MARKER: u16 = 0xe017;
 const REPLY_START: u16 = 0xe018;
+const SEARCH_START: u16 = 0xe01b;
+const SEARCH_END: u16 = 0xe01c;
 const REPLY_COPY: u16 = 0xe019;
 const REPLY_END: u16 = 0xe01a;
 const CODE_ACTION_SPACES: usize = 5;
@@ -1277,7 +1279,7 @@ fn automation_transcript_displays_the_message_from_saved_and_live_replies() {
     let wrapped = format!(
         "<heartbeat>\n  <automation_id>update-model-signal-news</automation_id>\n  <decision>NOTIFY</decision>\n  <message>{message}</message>\n</heartbeat>"
     );
-    let render = |history: &History| unsafe { transcript(0, history, Path::new(".")).rtf };
+    let render = |history: &History| unsafe { transcript(0, history, Path::new("."), None).rtf };
     let saved = History::load(
         &json!({"turns":[{"id":"scheduled","status":"completed","items":[
             {"id":"reply","type":"agentMessage","phase":"final_answer","text":wrapped}
@@ -1777,10 +1779,40 @@ pub unsafe fn image_anchors(edit: H, count: usize) -> Vec<(usize, isize)> {
     result
 }
 
+pub unsafe fn reveal_search_hit(edit: H, query: &str, occurrence: usize) -> bool {
+    use windows::{
+        core::PCWSTR,
+        Win32::UI::Controls::RichEdit::{CHARRANGE, EM_FINDTEXTEXW, EM_HIDESELECTION, FINDTEXTEXW},
+    };
+    let find = |needle: &[u16], from, to| {
+        let mut request = FINDTEXTEXW {
+            chrg: CHARRANGE { cpMin: from, cpMax: to },
+            lpstrText: PCWSTR(needle.as_ptr()),
+            ..Default::default()
+        };
+        (SendMessageW(edit, EM_FINDTEXTEXW, 1, (&mut request as *mut FINDTEXTEXW) as isize) >= 0)
+            .then_some(request.chrgText)
+    };
+    let Some(start) = find(&[SEARCH_START, 0], 0, -1) else { return false };
+    let Some(end) = find(&[SEARCH_END, 0], start.cpMax, -1) else { return false };
+    let needle = wide(query);
+    let mut from = start.cpMax;
+    let mut match_range = CHARRANGE { cpMin: from, cpMax: from };
+    for _ in 0..=occurrence {
+        let Some(found) = find(&needle, from, end.cpMin) else { break };
+        match_range = found;
+        from = found.cpMax;
+    }
+    SendMessageW(edit, EM_SETSEL, match_range.cpMin as usize, match_range.cpMax as isize);
+    SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+    SendMessageW(edit, EM_HIDESELECTION, 0, 0);
+    true
+}
+
 /// Rich Edit paints a one-cell table as a shaded prompt while keeping every
 /// message selectable in the same document. The row boundary uses the actual
 /// formatting width so the prompt aligns with the column when the window resizes.
-pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rendered {
+pub unsafe fn transcript(window: H, history: &History, workspace: &Path, search_item: Option<&str>) -> Rendered {
     let files = FileLinks::new(workspace);
     let (content_px, code_px) = theme::font_sizes();
     let (content, code) = (half_points(content_px), half_points(code_px));
@@ -1818,6 +1850,7 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
         .enumerate()
     {
         let work = history.work.get(id);
+        let search_target = search_item == Some(id.as_str());
         if i != 0 && !previous_reply_copy {
             let gap = if work.is_some() {
                 44
@@ -1964,7 +1997,13 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
                     );
                 }
             }
+            if search_target {
+                let _ = write!(out, r"{{\v\u{SEARCH_START}?}}");
+            }
             message(&mut out, body, content, code, &mut actions, &files, None);
+            if search_target {
+                let _ = write!(out, r"{{\v\u{SEARCH_END}?}}");
+            }
             out.push_str(r"\cell\row ");
             prompt_index += 1;
         } else {
@@ -2009,6 +2048,9 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
                 }
                 out.push_str(r"\pard\ql\fs12\par ");
             }
+            if search_target {
+                let _ = write!(out, r"{{\v\u{SEARCH_START}?}}");
+            }
             assistant_message(
                 &mut out,
                 body,
@@ -2030,6 +2072,9 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
                     }
                 },
             );
+            if search_target {
+                let _ = write!(out, r"{{\v\u{SEARCH_END}?}}");
+            }
             question_card(&mut out, &mut actions, history, id, content);
             if copy_reply {
                 let action = actions.len();
