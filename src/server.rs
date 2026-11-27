@@ -15,9 +15,14 @@ pub struct Server {
     child: Child,
     input: Option<Sender<Value>>,
     pub events: Receiver<Result<Value, String>>,
+    pub antigravity: bool,
 }
 impl Server {
     pub fn launch(window: isize) -> io::Result<Self> {
+        if super::antigravity::requested() {
+            let executable = super::antigravity::executable()?;
+            return Self::spawn(window, executable, "acp", true);
+        }
         let mut paths: Vec<PathBuf> = vec![];
         if let Some(local) = env::var_os("LOCALAPPDATA") {
             let bin = PathBuf::from(local).join("OpenAI/Codex/bin");
@@ -46,8 +51,12 @@ impl Server {
                 "Install the official Codex CLI first.",
             )
         })?;
+        Self::spawn(window, exe.clone(), "app-server", false)
+    }
+
+    fn spawn(window: isize, exe: PathBuf, command: &str, antigravity: bool) -> io::Result<Self> {
         let mut child = Command::new(exe)
-            .arg("app-server")
+            .arg(command)
             .current_dir(crate::paths::data_dir()?)
             .creation_flags(0x08000000)
             .stdin(Stdio::piped())
@@ -71,6 +80,15 @@ impl Server {
                 }
             }
         };
+        if antigravity {
+            super::antigravity::bridge(stdout, stdin, rx, tx, wake);
+            return Ok(Self {
+                child,
+                input: Some(input),
+                events,
+                antigravity: true,
+            });
+        }
         let failures = tx.clone();
         thread::spawn(move || {
             for message in rx {
@@ -107,6 +125,7 @@ impl Server {
             child,
             input: Some(input),
             events,
+            antigravity: false,
         })
     }
     pub fn send(&self, v: Value) {
@@ -119,6 +138,9 @@ impl Server {
     }
 
     pub fn release_remote_for_exit(&self) {
+        if self.antigravity {
+            return;
+        }
         const ID: &str = "codex-lite-release-remote-before-exit";
         self.send(json!({
             "id": ID,

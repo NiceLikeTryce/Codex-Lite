@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod appearance;
+mod antigravity;
 mod archive;
 mod browser;
 mod chatmenu;
@@ -615,6 +616,8 @@ enum Pending {
     Rename(String, String),
     Remove(String),
     Fork,
+    BranchPoints(String),
+    AgentModels(String),
     LibraryConnect(String, usize),
     Library(String, usize),
     ConnectorList(String),
@@ -1121,7 +1124,7 @@ impl App {
         app
     }
     fn release_writers_when_idle(&mut self) {
-        if !self.online || self.remote.holds_connection() {
+        if self.server.antigravity || !self.online || self.remote.holds_connection() {
             unsafe {
                 KillTimer(self.w, IDLE_WRITER_TIMER);
             }
@@ -1156,7 +1159,7 @@ impl App {
     }
 
     fn schedule_idle_release(&self) {
-        if !self.extra.scheduled_window {
+        if !self.extra.scheduled_window && !self.server.antigravity {
             unsafe {
                 SetTimer(self.w, IDLE_WRITER_TIMER, 2400, None);
             }
@@ -2972,6 +2975,24 @@ impl App {
             TITLE_EDIT if notify == EN_KILLFOCUS => self.finish_title(true),
             REFRESH_CHAT => self.refresh_view(),
             NEW if self.can_new_chat() => {
+                if !self.server.antigravity && theme::client(|settings| settings.antigravity) {
+                    let field = form::Field { choices: &["Codex", "Antigravity"], ..form::Field::text("Agent", "Codex") };
+                    let Some(choice) = form::show(self.w, "New chat", vec![field]).and_then(|mut values| values.pop()) else {
+                        return;
+                    };
+                    if choice == "Antigravity" {
+                        match antigravity::executable().and_then(|_| std::env::current_exe())
+                            .and_then(|exe| std::process::Command::new(exe)
+                                .args(["--antigravity", "--new-chat", "--workspace"]).arg(&self.workspace).spawn())
+                        {
+                            Ok(_) => {}
+                            Err(error) => {
+                                form::message(self.w, &error.to_string(), "Antigravity", MB_OK | MB_ICONWARNING);
+                            }
+                        }
+                        return;
+                    }
+                }
                 unsafe {
                     SendMessageW(self.list, LB_SETCURSEL, usize::MAX, 0);
                 }
@@ -3184,6 +3205,17 @@ impl App {
             }
             Pending::Account => {
                 let a = &v["account"];
+                if self.server.antigravity && a["type"] == "antigravity" {
+                    self.account = "Antigravity CLI".into();
+                    self.online = true;
+                    self.refresh(false);
+                    self.req(Pending::Models, "model/list", json!({}));
+                    self.info("Ready");
+                    if let Some(id) = self.open_thread.take() {
+                        self.select(id);
+                    }
+                    return;
+                }
                 if strv(a, "type") != "chatgpt" {
                     if self.extra.scheduled_window {
                         self.finish_scheduled_run("Sign-in required");
@@ -3268,6 +3300,11 @@ impl App {
                 }
                 self.sync_pickers();
             }
+            Pending::AgentModels(chat) if chat == self.selected => {
+                self.catalog = entries(&v["data"]).filter_map(Model::parse).collect();
+                self.sync_pickers();
+            }
+            Pending::AgentModels(_) => {}
             Pending::SidebarProjects => {
                 for project in entries(&v["data"]) {
                     let id = strv(project, "id");
@@ -3337,6 +3374,9 @@ impl App {
                 if id == self.selected && epoch == self.history_epoch && self.loading =>
             {
                 let t = &v["thread"];
+                if self.server.antigravity {
+                    self.req(Pending::AgentModels(id.clone()), "model/list", json!({"threadId":id}));
+                }
                 if legacy {
                     self.history = History::load(t);
                     self.scroll_to_end = true;
@@ -3430,6 +3470,9 @@ impl App {
                     self.drafts.remove("");
                 }
                 self.selected = id.into();
+                if self.server.antigravity {
+                    self.req(Pending::AgentModels(id.into()), "model/list", json!({"threadId":id}));
+                }
                 if let Some(last_chat) = &mut self.last_chat {
                     last_chat.remember(id);
                 }
@@ -3501,6 +3544,8 @@ impl App {
                     self.refresh(false);
                 }
             }
+            Pending::BranchPoints(chat) if self.selected == chat => self.choose_branch_point(&chat, v),
+            Pending::BranchPoints(_) => {}
             Pending::Release => {}
             Pending::Stop(id) if id == self.selected && self.busy => self.info("Stopping…"),
             _ => {}
@@ -3527,6 +3572,36 @@ impl App {
         }
         let method = strv(&m, "method");
         let p = &m["params"];
+        if self.server.antigravity && method == "antigravity/models" {
+            if p["threadId"] == self.selected {
+                self.catalog = entries(&p["data"]).filter_map(Model::parse).collect();
+                self.sync_pickers();
+            }
+            return;
+        }
+        if self.server.antigravity && method == "antigravity/permission" {
+            let chat = format!("agy-{}", strv(p, "sessionId"));
+            let tool = &p["toolCall"];
+            let details = format!(
+                "{}\r\n\r\n{}",
+                strv(tool, "title"),
+                tool["rawInput"].to_string().chars().take(1200).collect::<String>(),
+            );
+            let active = self.chat_running(&chat);
+            let allow = entries(&p["options"]).find(|choice| choice["kind"] == "allow_once");
+            let deny = entries(&p["options"]).find(|choice| choice["kind"] == "reject_once");
+            let selected = if active && allow.is_some()
+                && form::confirm_with_title(self.w, "Antigravity permission", &details, "Allow once")
+            {
+                allow
+            } else {
+                deny
+            };
+            let outcome = selected.and_then(|choice| choice["optionId"].as_str())
+                .map_or_else(|| json!({"outcome":"cancelled"}), |option| json!({"outcome":"selected","optionId":option}));
+            self.server.send(json!({"id":m["id"],"result":{"outcome":outcome}}));
+            return;
+        }
         if method == "item/tool/call" && strv(p, "tool") == browser::TOOL && !m["id"].is_null() {
             if let Some(sender) = self.server.responder() {
                 let permitted = !self.extra.scheduled_window && !self.selected.is_empty()
@@ -4737,7 +4812,12 @@ fn main() {
         }
         let minimized = std::env::args().any(|arg| arg == "--minimized");
         let analytics = preview || std::env::args().any(|arg| arg == "--account-analytics");
-        let primary = if remote::host_window() {
+        let agy = antigravity::requested();
+        if agy && !theme::client(|settings| settings.antigravity) {
+            form::message(0, "Enable Antigravity in Settings → Connections.", "Antigravity", MB_OK);
+            return;
+        }
+        let primary = if !agy && remote::host_window() {
             match instance::enter(minimized, analytics) {
                 Ok(Some(primary)) => Some(primary),
                 Ok(None) => return,
@@ -4770,7 +4850,7 @@ fn main() {
         let w = CreateWindowExW(
             0,
             class.as_ptr(),
-            wide("Codex Lite").as_ptr(),
+            wide(if agy { "Codex Lite · Antigravity" } else { "Codex Lite" }).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -4842,8 +4922,18 @@ fn main() {
             app.run_schedule = Some(strv(&data, "prompt").to_owned());
             app.extra.scheduled_window = true;
         } else if let Ok(dir) = paths::data_dir() {
-            app.last_chat = Some(paths::LastChat::load(dir.join("last-chat.json")));
-            app.load_resume(dir.join("chat-resume.json"));
+            let last_chat = if agy { "agy-last-chat.json" } else { "last-chat.json" };
+            let resume = if agy { "agy-chat-resume.json" } else { "chat-resume.json" };
+            app.last_chat = Some(paths::LastChat::load(dir.join(last_chat)));
+            app.load_resume(dir.join(resume));
+            if agy && std::env::args().any(|arg| arg == "--new-chat") {
+                app.initial_list = false;
+                if let Some(workspace) = std::env::args().skip_while(|arg| arg != "--workspace").nth(1) {
+                    if std::path::Path::new(&workspace).is_absolute() && std::path::Path::new(&workspace).is_dir() {
+                        app.set_folder(&workspace);
+                    }
+                }
+            }
         }
         app.layout();
         app.render();

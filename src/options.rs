@@ -23,6 +23,8 @@ const LEGACY_WALLPAPER_TAB: i32 = 2246;
 const ACCOUNT: i32 = 2247;
 const WORKFLOW: i32 = 2248;
 const CONNECTIONS: i32 = 2266;
+const ANTIGRAVITY: i32 = 2341;
+const ANTIGRAVITY_SIGN_IN: i32 = 2342;
 const PERSONALIZATION: i32 = 2280;
 const USAGE_SECTION: i32 = 2290;
 pub const SEARCH: i32 = 2297;
@@ -806,6 +808,7 @@ unsafe fn read_selections(h: H, s: &mut Settings) {
     s.client.permission_notifications = read(PERMISSION_NOTIFICATIONS) == 1;
     s.client.notification_sound = theme::NotificationSound::from_index(read(NOTIFICATION_SOUND));
     s.client.close_to_tray = read(CLOSE_TO_TRAY) == 1;
+    s.client.antigravity = read(ANTIGRAVITY) == 1;
     s.client.pointer_cursors = read(POINTER_CURSORS) == 1;
     s.auto_usage = read(USAGE_AUTO) == 1;
     s.startup = (read(MODE).min(2)) as u32;
@@ -838,6 +841,7 @@ unsafe fn sync(h: H, s: &Settings) {
         ),
         (NOTIFICATION_SOUND, s.client.notification_sound as usize),
         (CLOSE_TO_TRAY, s.client.close_to_tray as usize),
+        (ANTIGRAVITY, s.client.antigravity as usize),
         (POINTER_CURSORS, s.client.pointer_cursors as usize),
         (USAGE_AUTO, s.auto_usage as usize),
     ] {
@@ -1352,6 +1356,9 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         button("Archived chats…", archive::BUTTON, 216, 215, 200);
         group.set(CONNECTIONS as isize);
         heading("Connections");
+        label("Enable Antigravity", 216, 395, 150);
+        dropdown(ANTIGRAVITY, 370, 395, 88, &["Off", "On"]);
+        button("Sign in to Antigravity…", ANTIGRAVITY_SIGN_IN, 469, 395, 205);
         make(
             "STATIC",
             "Remote control is off",
@@ -1697,6 +1704,16 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         usage_page::FILTER => {
             if (w >> 16) as u32 == EN_CHANGE {
                 PostMessageW(GetParent(h), usage_page::COMMAND, usage_page::UPDATE, -1);
+            }
+        }
+        ANTIGRAVITY_SIGN_IN => {
+            use std::os::windows::process::CommandExt;
+            if let Err(error) = antigravity::executable().and_then(|exe| {
+                std::process::Command::new(exe).args(["acp", "--login"])
+                    .creation_flags(0x00000010) // CREATE_NEW_CONSOLE
+                    .spawn()
+            }) {
+                notify_error(h, "Antigravity sign-in", &error.to_string());
             }
         }
         usage_page::REFRESH

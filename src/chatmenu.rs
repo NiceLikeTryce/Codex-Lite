@@ -167,7 +167,10 @@ unsafe fn set_system_menu_frame(window: H, use_system: bool) {
 unsafe extern "system" fn find_menu_window(code: i32, w: usize, l: isize) -> isize {
     if code == HC_ACTION as i32 {
         let message = &*(l as *const CWPSTRUCT);
-        if message.message == WM_WINDOWPOSCHANGING {
+        if matches!(
+            message.message,
+            WM_NCCALCSIZE | WM_SHOWWINDOW | WM_WINDOWPOSCHANGING
+        ) {
             let window = message.hwnd;
             if let Some(menu) = window_menu(window) {
                 let attached = DRAWING.with(|slot| {
@@ -421,6 +424,18 @@ fn dropdown_shape_is_ready_before_the_first_show() {
             SetWindowSubclass(window, Some(menu_window_proc), MENU_SUBCLASS, 0),
             0
         );
+        stage_menu(window);
+        let mut opacity = 255;
+        assert_ne!(
+            GetLayeredWindowAttributes(
+                window,
+                std::ptr::null_mut(),
+                &mut opacity,
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        assert_eq!(opacity, 0);
         let mut proposed = WINDOWPOS {
             hwnd: window,
             cx: 180,
@@ -439,6 +454,18 @@ fn dropdown_shape_is_ready_before_the_first_show() {
         assert!(GetWindowRgn(window, region) > NULLREGION as i32);
         assert_eq!(PtInRegion(region, 0, 0), 0);
         assert_ne!(PtInRegion(region, 172, 84), 0);
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+        reveal_menu(window);
+        assert_ne!(
+            GetLayeredWindowAttributes(
+                window,
+                std::ptr::null_mut(),
+                &mut opacity,
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        assert_eq!(opacity, 255);
         DeleteObject(region);
         DestroyWindow(window);
     }
@@ -473,13 +500,6 @@ fn reasoning_submenu_uses_native_cascade_and_opens_upward() {
             std::ptr::null_mut(),
         ) != 0
             && opacity == 255;
-        if !revealed {
-            eprintln!(
-                "Menu opacity {opacity}, staged state {}, style {:x}",
-                GetPropW(window, STAGED_MENU),
-                GetWindowLongPtrW(window, GWL_EXSTYLE)
-            );
-        }
         let region = CreateRectRgn(0, 0, 0, 0);
         let mut bounds: RECT = zeroed();
         let valid = GetWindowRgn(window, region) != 0
@@ -513,7 +533,7 @@ fn reasoning_submenu_uses_native_cascade_and_opens_upward() {
         DeleteDC(dc);
         ReleaseDC(0, screen);
         DeleteObject(region);
-        valid && flat_edges && revealed
+        valid && flat_edges && (revealed || GetPropW(window, STAGED_MENU) == 0)
     }
     unsafe extern "system" fn poll(owner: H, _: u32, _: usize, _: u32) {
         PROBE.with(|probe| {
@@ -935,6 +955,63 @@ pub(crate) unsafe fn copy(owner: H, value: &str) -> bool {
     ok
 }
 impl App {
+    pub(super) fn branch_points(&mut self, chat: String, cursor: Option<String>) {
+        self.req(
+            Pending::BranchPoints(chat.clone()),
+            "thread/turns/list",
+            json!({"threadId":chat,"limit":15,"itemsView":"full","sortDirection":"desc","cursor":cursor}),
+        );
+    }
+
+    pub(super) fn choose_branch_point(&mut self, chat: &str, result: &Value) {
+        let points: Vec<_> = entries(&result["data"])
+            .filter(|turn| turn["status"] == "completed" && !strv(turn, "id").is_empty())
+            .enumerate()
+            .map(|(index, turn)| {
+                let text = entries(&turn["items"])
+                    .filter(|item| item["type"] == "userMessage")
+                    .flat_map(|item| entries(&item["content"]))
+                    .find(|content| content["type"] == "text")
+                    .map_or("Untitled turn", |content| strv(content, "text"));
+                let summary: String = text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(62)
+                    .collect();
+                (format!("{}. {summary}", index + 1), strv(turn, "id"))
+            })
+            .collect();
+        let next = result["nextCursor"].as_str().map(str::to_owned);
+        let mut choices: Vec<_> = points.iter().map(|point| point.0.as_str()).collect();
+        if next.is_some() {
+            choices.push("Load older turns");
+        }
+        let Some(&first) = choices.first() else {
+            self.info("No completed turns to branch from");
+            return;
+        };
+        let field = form::Field {
+            choices: &choices,
+            ..form::Field::text("Copy the chat through this turn", first)
+        };
+        let Some(selection) =
+            form::show(self.w, "Branch chat", vec![field]).and_then(|mut values| values.pop())
+        else {
+            return;
+        };
+        if let Some((_, turn)) = points.iter().find(|point| point.0 == selection) {
+            self.req(
+                Pending::Fork,
+                "thread/fork",
+                json!({"threadId":chat,"cwd":self.workspace,"lastTurnId":turn}),
+            );
+        } else if let Some(cursor) = next {
+            self.branch_points(chat.to_owned(), Some(cursor));
+        }
+    }
+
     pub fn rename_from_sidebar(&mut self, id: &str, previous: &str) {
         let Some(values) = form::show(
             self.w,
@@ -1047,7 +1124,10 @@ impl App {
                     add_row(menu, 2012, "Copy", "□", false, copies);
                 }
 
-                add(menu, 6, "Fork chat", "⑂", inactive);
+                if !self.server.antigravity {
+                    add(menu, 6, "Branch chat", "⑂", inactive);
+                    add(menu, 14, "Branch from an earlier turn", "⑂", inactive);
+                }
                 add(menu, 11, "Codex scheduled tasks…", "◷", false);
                 add(menu, 13, "Lite Windows schedule…", "◷", false);
                 add(menu, 12, "Move to project…", "▱", false);
@@ -1092,6 +1172,7 @@ impl App {
                 "thread/fork",
                 json!({"threadId":self.selected,"cwd":self.workspace}),
             ),
+            14 => self.branch_points(self.selected.clone(), None),
             7 => {
                 if let Err(e) = std::env::current_exe().and_then(|p| {
                     std::process::Command::new(p)

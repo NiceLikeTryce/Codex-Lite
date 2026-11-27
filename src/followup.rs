@@ -50,7 +50,7 @@ impl App {
             return;
         }
         let id = self.selected.clone();
-        let will_steer = theme::workflow(|settings| settings.steer_followups)
+        let will_steer = !self.server.antigravity && theme::workflow(|settings| settings.steer_followups)
             && self.extra.draft.goal.is_empty();
         let steer_in_flight = self
             .pending

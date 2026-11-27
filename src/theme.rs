@@ -344,6 +344,7 @@ pub struct ClientSettings {
     pub permission_notifications: bool,
     pub notification_sound: NotificationSound,
     pub close_to_tray: bool,
+    pub antigravity: bool,
     pub pointer_cursors: bool,
     pub shortcuts: shortcuts::Shortcuts,
 }
@@ -357,6 +358,7 @@ impl Default for ClientSettings {
             permission_notifications: true,
             notification_sound: NotificationSound::Codex,
             close_to_tray: true,
+            antigravity: false,
             pointer_cursors: true,
             shortcuts: shortcuts::Shortcuts::default(),
         }
@@ -385,6 +387,7 @@ impl ClientSettings {
             close_to_tray: value["closeToTray"]
                 .as_bool()
                 .unwrap_or(defaults.close_to_tray),
+            antigravity: value["antigravity"].as_bool().unwrap_or(false),
             pointer_cursors: value["pointerCursors"]
                 .as_bool()
                 .unwrap_or(defaults.pointer_cursors),
@@ -655,7 +658,7 @@ impl Settings {
                     "client": {"permissions":self.client.default_permissions,"uiFontSize":self.client.ui_font_size,"uiFontFamily":self.client.ui_face.name(),
                     "reduceMotion":self.client.reduce_motion,"permissionNotifications":self.client.permission_notifications,
                     "notificationSound":self.client.notification_sound.key(),"closeToTray":self.client.close_to_tray,"pointerCursors":self.client.pointer_cursors,
-                    "shortcuts":self.client.shortcuts.labels()}}),
+                    "antigravity":self.client.antigravity,"shortcuts":self.client.shortcuts.labels()}}),
             )?,
         )?;
         let old = launch_mode();
@@ -1266,6 +1269,7 @@ mod tests {
             permission_notifications: true,
             notification_sound: NotificationSound::Silent,
             close_to_tray: true,
+            antigravity: true,
             pointer_cursors: true,
             shortcuts: shortcuts::Shortcuts::default(),
         };
