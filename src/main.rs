@@ -4519,7 +4519,9 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
         WM_COMMAND if (a & 65535) == OPTIONS => {
             APP.with(|state| {
                 if let Some(app) = state.borrow_mut().as_mut() {
-                    if app.settings.is_none() {
+                    if let Some((pane, ..)) = &app.settings {
+                        options::open_general(*pane);
+                    } else {
                         let mut draft = Box::new(theme::current());
                         draft.startup = theme::launch_mode();
                         let pane = options::show(w, &app.account, &app.catalog, &mut draft);

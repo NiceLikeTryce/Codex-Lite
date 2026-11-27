@@ -12,14 +12,12 @@ const TITLE_FONT_PROPERTY: &str = "CodexLiteSettingsTitleFont";
 const TAB_FONT_PROPERTY: &str = "CodexLiteSettingsTabFont";
 const CHOICES_PROPERTY: &str = "CodexLiteSettingsChoices";
 const SECTION_PROPERTY: &str = "CodexLiteSettingsSection";
-const LAST_TAB_PROPERTY: &str = "CodexLiteLastSettingsTab";
 const LAST_APPLIED: &str = "CodexLiteLastApplied";
 const SHOW_SAVED: &str = "CodexLiteApplySaved";
 const SCALE_PROPERTY: &str = "CodexLiteSettingsScale";
 const FONT_PROPERTY: &str = "CodexLiteOptionsFont";
 const GENERAL: i32 = 2244;
 const APPEARANCE: i32 = 2245;
-const LEGACY_WALLPAPER_TAB: i32 = 2246;
 const ACCOUNT: i32 = 2247;
 const WORKFLOW: i32 = 2248;
 const CONNECTIONS: i32 = 2266;
@@ -833,49 +831,11 @@ unsafe extern "system" fn color_picker_hook(h: H, message: u32, w: usize, l: isi
         _ => 0,
     }
 }
-fn settings_tab(value: i32) -> Option<i32> {
-    let value = if value == LEGACY_WALLPAPER_TAB { APPEARANCE } else { value };
-    SECTIONS.iter().any(|(id, _)| *id == value).then_some(value)
-}
-
-fn last_tab_path() -> Option<std::path::PathBuf> {
-    paths::data_dir()
-        .ok()
-        .map(|dir| dir.join("settings-tab.txt"))
-}
-
-fn remembered_tab() -> i32 {
-    if cfg!(test) {
-        return GENERAL;
-    }
-    last_tab_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| text.trim().parse::<i32>().ok())
-        .and_then(settings_tab)
-        .unwrap_or(GENERAL)
-}
-
-fn remember_tab(section: i32) {
-    if cfg!(test) || settings_tab(section).is_none() {
-        return;
-    }
-    let Some(path) = last_tab_path() else {
-        return;
-    };
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    if std::fs::write(&temp, section.to_string()).is_ok() && std::fs::rename(&temp, path).is_err() {
-        let _ = std::fs::remove_file(temp);
-    }
-}
-
 unsafe fn section(h: H, selected: i32) {
     if selected != USAGE_SECTION {
         usage_web::close();
     }
     SetPropW(h, wide(SECTION_PROPERTY).as_ptr(), selected as isize);
-    if settings_tab(selected).is_some() {
-        SetPropW(h, wide(LAST_TAB_PROPERTY).as_ptr(), selected as isize);
-    }
     for (id, _) in SECTIONS {
         InvalidateRect(GetDlgItem(h, id), std::ptr::null(), 0);
     }
@@ -1728,7 +1688,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         SendMessageW(h, DM_SETDEFID, IDOK as usize, 0);
         sync(h, &*(l as *const Settings));
         poll_antigravity(h);
-        navigate(h, remembered_tab());
+        section(h, GENERAL);
         return 1;
     }
     if m == WM_ERASEBKGND {
@@ -1822,7 +1782,6 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         if !account.is_null() {
             drop(Box::from_raw(account));
         }
-        remember_tab(RemovePropW(h, wide(LAST_TAB_PROPERTY).as_ptr()) as i32);
         RemovePropW(h, wide(SHOW_SAVED).as_ptr());
         let saved = RemovePropW(h, wide(LAST_APPLIED).as_ptr()) as *mut Settings;
         if !saved.is_null() {
@@ -2159,13 +2118,15 @@ pub unsafe fn show(w: H, account: &str, catalog: &[Model], draft: &mut Settings)
     if pane != 0 {
         layout(w, pane);
         ShowWindow(pane, SW_SHOW);
-        let selected = GetPropW(pane, wide(SECTION_PROPERTY).as_ptr()) as i32;
-        if selected == GENERAL {
-            updates::opened(pane);
-        }
-        SetFocus(GetDlgItem(pane, settings_tab(selected).unwrap_or(GENERAL)));
+        updates::opened(pane);
+        SetFocus(GetDlgItem(pane, GENERAL));
     }
     pane
+}
+
+pub unsafe fn open_general(pane: H) {
+    navigate(pane, GENERAL);
+    SetFocus(GetDlgItem(pane, GENERAL));
 }
 
 pub unsafe fn open_usage(pane: H) {
@@ -2476,6 +2437,7 @@ mod tests {
                 "Native Options dialog creation failed: {}",
                 GetLastError()
             );
+            assert_eq!(GetPropW(h, wide(SECTION_PROPERTY).as_ptr()), GENERAL as isize);
             MoveWindow(h, 0, 0, 735, 540, 0);
             let mut client: RECT = zeroed();
             GetClientRect(h, &mut client);
@@ -2550,8 +2512,9 @@ mod tests {
             assert_eq!(draft.general.effort, default_effort);
             SendMessageW(h, WM_COMMAND, toggle, 0);
             assert!(draft.general.hidden_efforts.is_empty());
-            assert_eq!(settings_tab(LEGACY_WALLPAPER_TAB), Some(APPEARANCE));
-            assert_eq!(GetDlgItem(h, LEGACY_WALLPAPER_TAB), 0);
+            section(h, APPEARANCE);
+            open_general(h);
+            assert_eq!(GetPropW(h, wide(SECTION_PROPERTY).as_ptr()), GENERAL as isize);
             for id in [PHOTO, BACKGROUND, PLACEMENT, TRANSPARENCY, BLUR] {
                 assert_eq!(
                     GetWindowLongPtrW(GetDlgItem(h, id), GWLP_USERDATA),
