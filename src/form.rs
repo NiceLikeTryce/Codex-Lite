@@ -129,7 +129,6 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
                     "EDIT",
                     "",
                     WS_TABSTOP
-                        | WS_BORDER
                         | ES_CENTER as u32
                         | if field.multiline {
                             WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
@@ -197,9 +196,12 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
         }
         return 0;
     }
+    if m == WM_CTLCOLOREDIT {
+        return popup::input_color(w as HDC);
+    }
     if matches!(
         m,
-        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX
     ) {
         return appearance::options_color(w as isize);
     }
@@ -806,6 +808,7 @@ fn editor_resize_expands_text_and_keeps_buttons_visible() {
         assert!(ok.top > expanded.bottom && cancel.right < ok.left);
         assert!((cancel.left + ok.right - expanded.left - expanded.right).abs() <= 1);
         let edit = GetDlgItem(editor, FIRST_INPUT);
+        assert_eq!(GetWindowLongPtrW(edit, GWL_STYLE) & WS_BORDER as isize, 0);
         assert_eq!(text(edit), "a draft to keep");
         let mut key = MSG {
             hwnd: edit,

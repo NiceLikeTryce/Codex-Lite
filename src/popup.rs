@@ -25,6 +25,14 @@ pub unsafe fn content_font(window: H) -> HFONT {
     })
 }
 
+pub unsafe fn input_color(dc: HDC) -> HBRUSH {
+    let fill = appearance::highlight_color(appearance::COMPOSER, 6);
+    SetTextColor(dc, theme::color(appearance::INK));
+    SetBkColor(dc, fill);
+    SetDCBrushColor(dc, fill);
+    GetStockObject(DC_BRUSH)
+}
+
 pub fn header(window: H) -> i32 {
     px(window, 46)
 }
@@ -143,8 +151,6 @@ unsafe extern "system" fn caption_proc(
             GetClientRect(window, &mut client);
             let brush = appearance::options_color(dc);
             FillRect(dc, &client, brush);
-            SetDCBrushColor(dc, appearance::caption_colors().2);
-            FrameRect(dc, &client, GetStockObject(DC_BRUSH));
             return 1;
         }
         WM_COMMAND if w & 65535 == CLOSE as usize => {

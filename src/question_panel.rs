@@ -1075,7 +1075,7 @@ unsafe extern "system" fn procedure(pane: H, message: u32, w: usize, l: isize) -
                 pane,
                 "EDIT",
                 "",
-                WS_TABSTOP | WS_BORDER | (ES_AUTOHSCROLL | ES_CENTER) as u32,
+                WS_TABSTOP | (ES_AUTOHSCROLL | ES_CENTER) as u32,
                 CUSTOM as usize,
                 font,
             );
@@ -1117,6 +1117,7 @@ unsafe extern "system" fn procedure(pane: H, message: u32, w: usize, l: isize) -
         WM_CTLCOLORSTATIC if GetDlgCtrlID(l) == KEYBOARD_HINT => {
             appearance::settings_label(w as HDC, false, true)
         }
+        WM_CTLCOLOREDIT if GetDlgCtrlID(l) == CUSTOM => popup::input_color(w as HDC),
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORDLG => {
             appearance::options_color(w as HDC)
         }
