@@ -304,21 +304,41 @@ impl App {
             self.btn(MODEL),
             TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
             |menu| {
-                let submenu = if efforts.is_empty() {
+                let submenu = if efforts.is_empty() || self.server.antigravity {
                     0
                 } else {
                     CreatePopupMenu()
                 };
-                if submenu == 0 {
+                if efforts.is_empty() {
+                    let message = if self.server.antigravity
+                        && self.effective_model().is_some_and(|model| model.efforts.is_empty())
+                    {
+                        "Fixed reasoning level"
+                    } else {
+                        "No visible thinking strengths"
+                    };
                     chatmenu::add_icon_row(
                         menu,
                         0,
-                        "No visible thinking strengths",
+                        message,
                         appearance::MenuIcon::Reasoning,
                         true,
                         0,
                     );
                 } else {
+                    let effort_menu = if submenu == 0 {
+                        chatmenu::add_icon_row(
+                            menu,
+                            0,
+                            "Reasoning effort",
+                            appearance::MenuIcon::Reasoning,
+                            true,
+                            0,
+                        );
+                        menu
+                    } else {
+                        submenu
+                    };
                     for (i, effort) in efforts.iter().enumerate() {
                         let glyph = if self.effective_effort() == effort {
                             "✓"
@@ -326,7 +346,7 @@ impl App {
                             ""
                         };
                         chatmenu::add_row(
-                            submenu,
+                            effort_menu,
                             first_effort + i,
                             &effort_title(effort),
                             glyph,
@@ -334,12 +354,14 @@ impl App {
                             0,
                         );
                     }
-                    chatmenu::add_upward_submenu(
-                        menu,
-                        "Reasoning effort",
-                        appearance::MenuIcon::Reasoning,
-                        submenu,
-                    );
+                    if submenu != 0 {
+                        chatmenu::add_upward_submenu(
+                            menu,
+                            "Reasoning effort",
+                            appearance::MenuIcon::Reasoning,
+                            submenu,
+                        );
+                    }
                 }
                 chatmenu::add_row(menu, 0, "", "", true, 0);
                 if available.is_empty() {
