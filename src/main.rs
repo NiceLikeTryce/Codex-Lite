@@ -301,6 +301,7 @@ impl ActivityItem {
 #[derive(Default)]
 struct History {
     messages: Vec<(String, String, String)>,
+    reply_turns: HashMap<String, String>,
     patches: Vec<(String, String)>,
     shown: usize,
     work: HashMap<String, WorkSummary>,
@@ -508,6 +509,10 @@ impl History {
         self.turn_started = None;
         if let Some(answer) = final_item {
             self.update(&answer.id, "Codex", &answer.text, false);
+            let id = strv(turn, "id");
+            if turn["status"] == "completed" && !id.is_empty() {
+                self.reply_turns.insert(answer.id.clone(), id.to_owned());
+            }
         }
         let mut lines = Vec::new();
         for item in &items {
@@ -571,6 +576,7 @@ impl History {
         older.messages.append(&mut self.messages);
         older.patches.append(&mut self.patches);
         self.messages = older.messages;
+        self.reply_turns.extend(older.reply_turns);
         self.patches = older.patches;
         self.work.extend(older.work);
         self.async_questions.extend(older.async_questions);
@@ -1916,6 +1922,15 @@ impl App {
                     "Clipboard unavailable."
                 });
             }
+            document::Action::BranchReply(turn) => {
+                if !self.server.antigravity && self.online && !self.selected.is_empty() {
+                    self.req(
+                        Pending::Fork,
+                        "thread/fork",
+                        json!({"threadId":self.selected,"cwd":self.workspace,"lastTurnId":turn}),
+                    );
+                }
+            }
             document::Action::SaveCode { code, language } => {
                 match workspace::save_code(self.w, &language) {
                     Ok(Some(path)) => match std::fs::write(path, code) {
@@ -2879,6 +2894,7 @@ impl App {
                         &self.history,
                         Path::new(&self.workspace),
                         self.search_jump.as_ref().map(|hit| hit.item.as_str()),
+                        !self.server.antigravity,
                     );
                     self.transcript_actions = transcript.actions;
                     (
@@ -4155,6 +4171,7 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                                 action @ (document::Action::ToggleWork(_)
                                 | document::Action::CopyCode(_)
                                 | document::Action::CopyReply(_)
+                                | document::Action::BranchReply(_)
                                 | document::Action::SelectImage(..)
                                 | document::Action::SaveCode { .. }),
                             ) = app.transcript_actions.get(a).cloned()
@@ -6696,7 +6713,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 document::Action::OpenLink(url) if url == "https://example.com/guide_(windows)"
             ));
             let rendered =
-                document::transcript(app.output, &app.history, Path::new(&app.workspace), None);
+                document::transcript(app.output, &app.history, Path::new(&app.workspace), None, true);
             assert!(rendered.rtf.contains(r"\fldrslt \cf11\ul the guide"));
             let code_label = transcript_position(app.output, "rust");
             assert!(!collapsed.contains("Copy") && !collapsed.contains("Save"));
@@ -7195,6 +7212,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             let edit = app.output;
             let body = "**Reply heading**\n\n```text\nsample code\n```";
             app.history.update("first", "Codex", body, false);
+            app.history.reply_turns.insert("first".into(), "completed-first".into());
             app.history.update("prompt", "You", "Follow-up question.", false);
             app.history.update("last", "Codex", "Second reply.", false);
             app.render();
@@ -7216,6 +7234,15 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 SendMessageW(edit, WM_LBUTTONDOWN, 1, l);
                 SendMessageW(edit, WM_LBUTTONUP, 0, l);
                 assert_eq!(requested.take(), Some((action, edit)));
+                if expected == body {
+                    let branch_x = bounds.right + 12;
+                    let branch_click = (branch_x as isize & 0xffff) | (click.y as isize) << 16;
+                    assert!(matches!(&app.transcript_actions[action + 1], document::Action::BranchReply(turn) if turn == "completed-first"));
+                    SendMessageW(edit, WM_MOUSEMOVE, 0, branch_click);
+                    SendMessageW(edit, WM_LBUTTONDOWN, 1, branch_click);
+                    SendMessageW(edit, WM_LBUTTONUP, 0, branch_click);
+                    assert_eq!(requested.take(), Some((action + 1, edit)));
+                }
             }
             let prompt = transcript_position(edit, "Follow-up question.");
             assert!(document::reply_copy_target(edit, prompt).is_none());

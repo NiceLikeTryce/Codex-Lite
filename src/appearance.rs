@@ -181,6 +181,22 @@ pub unsafe fn draw_prompt_copy(dc: HDC, rect: RECT, hovered: bool) {
     });
 }
 
+pub unsafe fn draw_reply_branch(dc: HDC, rect: RECT, hovered: bool) {
+    if hovered {
+        round_fill(dc, rect, highlight_color(COMPOSER, 13));
+    }
+    let (x, y) = icon_center(rect);
+    smooth(dc, |graphics| {
+        stroke(argb(if hovered { INK } else { MUTED }), 1.35, |pen| {
+            GdipDrawLine(graphics, pen, x - 4.0, y - 3.5, x - 4.0, y + 3.5);
+            GdipDrawLine(graphics, pen, x - 4.0, y + 1.0, x + 4.0, y - 3.5);
+            for (left, top) in [(x - 6.0, y - 7.5), (x - 6.0, y + 3.5), (x + 2.0, y - 7.5)] {
+                GdipDrawEllipse(graphics, pen, left, top, 4.0, 4.0);
+            }
+        });
+    });
+}
+
 unsafe fn draw_compose(dc: HDC, x: f32, y: f32, color: u32) {
     smooth(dc, |graphics| {
         stroke(argb(color), 1.35, |pen| {

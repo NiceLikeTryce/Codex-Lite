@@ -114,12 +114,14 @@ const SEARCH_START: u16 = 0xe01b;
 const SEARCH_END: u16 = 0xe01c;
 const REPLY_COPY: u16 = 0xe019;
 const REPLY_END: u16 = 0xe01a;
+const REPLY_COPY_AND_BRANCH: u16 = 0xe01d;
 const CODE_ACTION_SPACES: usize = 5;
 #[derive(Clone)]
 pub enum Action {
     ToggleWork(String),
     CopyCode(String),
     CopyReply(String),
+    BranchReply(String),
     SaveCode { code: String, language: String },
     OpenLink(String),
     OpenPath(std::path::PathBuf),
@@ -160,6 +162,7 @@ struct ReplyCopy {
     start: usize,
     footer: usize,
     action: usize,
+    branch: bool,
 }
 
 thread_local! {
@@ -211,12 +214,13 @@ unsafe fn index_copy_markers(edit: H) {
                 }
             }
             REPLY_START => start = Some(at),
-            REPLY_COPY => {
+            REPLY_COPY | REPLY_COPY_AND_BRANCH => {
                 if let (Some(start), Some(action)) = (start.take(), read_index(at, REPLY_END)) {
                     markers.replies.push(ReplyCopy {
                         start,
                         footer: at,
                         action,
+                        branch: unit == REPLY_COPY_AND_BRANCH,
                     });
                 }
             }
@@ -226,7 +230,12 @@ unsafe fn index_copy_markers(edit: H) {
     COPY_MARKERS.with(|cache| cache.borrow_mut().insert(edit, markers));
 }
 
+#[cfg(test)]
 pub(super) unsafe fn reply_copy_target(edit: H, point: POINT) -> Option<(RECT, usize)> {
+    reply_footer(edit, point).map(|(bounds, action, _)| (bounds, action))
+}
+
+pub(super) unsafe fn reply_footer(edit: H, point: POINT) -> Option<(RECT, usize, bool)> {
     let mut column: RECT = zeroed();
     SendMessageW(edit, EM_GETRECT, 0, &mut column as *mut _ as isize);
     if point.x < column.left || point.x >= column.right {
@@ -273,12 +282,13 @@ pub(super) unsafe fn reply_copy_target(edit: H, point: POINT) -> Option<(RECT, u
             if rect.top < client.top || rect.bottom > client.bottom {
                 continue;
             }
-            let over_button = point.x < rect.right
+            let right = rect.right + if reply.branch { PROMPT_COPY_WIDTH + 4 } else { 0 };
+            let over_button = point.x < right
                 && (rect.top - PROMPT_COPY_GAP..rect.bottom).contains(&point.y);
             let over_reply = (reply.start..=reply.footer).contains(&character)
                 && (position_y(reply.start)..rect.bottom).contains(&point.y);
             if over_button || over_reply {
-                return Some((rect, reply.action));
+                return Some((rect, reply.action, reply.branch));
             }
         }
         None
@@ -1279,7 +1289,7 @@ fn automation_transcript_displays_the_message_from_saved_and_live_replies() {
     let wrapped = format!(
         "<heartbeat>\n  <automation_id>update-model-signal-news</automation_id>\n  <decision>NOTIFY</decision>\n  <message>{message}</message>\n</heartbeat>"
     );
-    let render = |history: &History| unsafe { transcript(0, history, Path::new("."), None).rtf };
+    let render = |history: &History| unsafe { transcript(0, history, Path::new("."), None, true).rtf };
     let saved = History::load(
         &json!({"turns":[{"id":"scheduled","status":"completed","items":[
             {"id":"reply","type":"agentMessage","phase":"final_answer","text":wrapped}
@@ -1812,7 +1822,7 @@ pub unsafe fn reveal_search_hit(edit: H, query: &str, occurrence: usize) -> bool
 /// Rich Edit paints a one-cell table as a shaded prompt while keeping every
 /// message selectable in the same document. The row boundary uses the actual
 /// formatting width so the prompt aligns with the column when the window resizes.
-pub unsafe fn transcript(window: H, history: &History, workspace: &Path, search_item: Option<&str>) -> Rendered {
+pub unsafe fn transcript(window: H, history: &History, workspace: &Path, search_item: Option<&str>, branch_replies: bool) -> Rendered {
     let files = FileLinks::new(workspace);
     let (content_px, code_px) = theme::font_sizes();
     let (content, code) = (half_points(content_px), half_points(code_px));
@@ -2079,9 +2089,15 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path, search_
             if copy_reply {
                 let action = actions.len();
                 actions.push(Action::CopyReply(reply.to_owned()));
+                let marker = if let Some(turn) = history.reply_turns.get(id).filter(|_| branch_replies) {
+                    actions.push(Action::BranchReply(turn.clone()));
+                    REPLY_COPY_AND_BRANCH
+                } else {
+                    REPLY_COPY
+                };
                 let _ = write!(
                     out,
-                    r"\pard\ql\sl-{copy_space}\slmult0\f0\fs2 {{\v\u{REPLY_COPY}?{action}\u{REPLY_END}?}}\~\par\pard "
+                    r"\pard\ql\sl-{copy_space}\slmult0\f0\fs2 {{\v\u{marker}?{action}\u{REPLY_END}?}}\~\par\pard "
                 );
                 previous_reply_copy = true;
             }

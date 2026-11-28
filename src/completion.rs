@@ -272,12 +272,15 @@ impl History {
             return false;
         };
         let id = strv(answer, "id");
-        if id.is_empty()
-            || self
-                .messages
-                .iter()
-                .any(|row| row.0 == id && row.2 == strv(answer, "text"))
-        {
+        if id.is_empty() {
+            return false;
+        }
+        if self.messages.iter().any(|row| row.0 == id && row.2 == strv(answer, "text")) {
+            let turn_id = strv(turn, "id");
+            if !turn_id.is_empty() && !self.reply_turns.contains_key(id) {
+                self.reply_turns.insert(id.into(), turn_id.into());
+                return true;
+            }
             return false;
         }
         let placeholder = format!("activity:{}", strv(turn, "id"));
@@ -293,6 +296,7 @@ impl History {
         let insert = position.unwrap_or(self.messages.len());
         self.messages.retain(|row| !belongs(row));
         self.messages.splice(insert..insert, saved.messages);
+        self.reply_turns.extend(saved.reply_turns);
         let previous = self.work.remove(&placeholder);
         for (id, mut summary) in saved.work {
             summary.expanded = self
