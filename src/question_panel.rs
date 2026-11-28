@@ -99,6 +99,7 @@ struct View {
     submitting: bool,
     action_title: &'static str,
     hovered: Option<usize>,
+    pressed_choice: Option<(usize, usize)>,
     generation: usize,
 }
 
@@ -419,6 +420,7 @@ impl Panel {
                 || (!review && count > 1),
             action_title,
             hovered: None,
+            pressed_choice: None,
             submitting: false,
             generation: self.generation,
         };
@@ -986,18 +988,41 @@ unsafe extern "system" fn choice_hover(
 ) -> isize {
     if message == WM_NCDESTROY {
         RemoveWindowSubclass(list, Some(choice_hover), id);
+    } else if matches!(message, WM_LBUTTONDOWN | WM_CANCELMODE | WM_CAPTURECHANGED) {
+        let pointer = view_pointer(GetParent(list));
+        if let Some(data) = pointer.as_mut() {
+            data.pressed_choice = if message == WM_LBUTTONDOWN && !data.review {
+                choice_at(list, l).map(|row| (data.generation, row))
+            } else {
+                None
+            };
+        }
+    } else if message == WM_LBUTTONUP {
+        let pane = GetParent(list);
+        let pressed = view_pointer(pane).as_mut().and_then(|data| data.pressed_choice.take());
+        let released = choice_at(list, l);
+        let result = DefSubclassProc(list, message, w, l);
+        if let (Some((generation, pressed)), Some(row)) = (pressed, released) {
+            if let Some(data) = view_pointer(pane).as_ref() {
+                if pressed == row && data.generation == generation && !data.review
+                    && selected_row(pane) == Some(row)
+                {
+                    if data.custom_row == Some(row) {
+                        SetFocus(GetDlgItem(pane, CUSTOM));
+                    } else if IsWindowEnabled(GetDlgItem(pane, NEXT)) != 0 {
+                        post(pane, NEXT);
+                    }
+                }
+            }
+        }
+        return result;
     } else if message == WM_LBUTTONDBLCLK {
         let pane = GetParent(list);
-        if let Some(row) = choice_at(list, l) {
-            SendMessageW(list, LB_SETCURSEL, row, 0);
-            refresh_actions(pane);
-            let data = view(pane);
-            if data.review {
+        if view(pane).review {
+            if let Some(row) = choice_at(list, l) {
+                SendMessageW(list, LB_SETCURSEL, row, 0);
+                refresh_actions(pane);
                 post(pane, CHOICES);
-            } else if data.custom_row == Some(row) {
-                SetFocus(GetDlgItem(pane, CUSTOM));
-            } else if IsWindowEnabled(GetDlgItem(pane, NEXT)) != 0 {
-                post(pane, NEXT);
             }
         }
         return 0;
@@ -1315,7 +1340,7 @@ mod tests {
     }
 
     #[test]
-    fn async_choices_start_with_first_option_selected_and_require_explicit_submission() {
+    fn async_choices_submit_on_one_click() {
         unsafe {
             let (root, mut panel) = fixture();
             let prompts = questions::parse(&json!({"questions":[{
@@ -1347,25 +1372,14 @@ mod tests {
             assert_eq!(text(GetDlgItem(panel.window, NEXT)), "Confirm");
             assert_ne!(IsWindowEnabled(GetDlgItem(panel.window, NEXT)), 0);
             let mut command: MSG = zeroed();
-            assert_eq!(
-                PeekMessageW(&mut command, root, COMMAND, COMMAND, PM_REMOVE),
-                0
-            );
-            SendMessageW(
-                list,
-                WM_LBUTTONDBLCLK,
-                1,
-                ((bounds.bottom + 12) << 16 | 12) as isize,
-            );
-            assert_eq!(
-                PeekMessageW(&mut command, root, COMMAND, COMMAND, PM_REMOVE),
-                0
-            );
-            SendMessageW(list, WM_LBUTTONDBLCLK, 1, point);
             assert_ne!(
                 PeekMessageW(&mut command, root, COMMAND, COMMAND, PM_REMOVE),
                 0
             );
+            SendMessageW(list, WM_LBUTTONDBLCLK, 1, point);
+            SendMessageW(list, WM_LBUTTONUP, 0, point);
+            let mut duplicate: MSG = zeroed();
+            assert_eq!(PeekMessageW(&mut duplicate, root, COMMAND, COMMAND, PM_REMOVE), 0);
             assert_eq!(command.wParam, NEXT as usize);
             let Some(ResultAction::Async(_, answers)) =
                 panel.handle(command.wParam as i32, command.lParam as usize, true)
