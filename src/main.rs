@@ -4415,7 +4415,9 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                     }
                 }
             });
-            if theme::current().auto_usage {
+            // Antigravity refreshes on connect and after turns. Its CLI can
+            // allocate a console during quota checks, even with CREATE_NO_WINDOW.
+            if !antigravity::requested() && theme::current().auto_usage {
                 PostMessageW(w, REFRESH_LIMITS, 0, 0);
             }
             0
@@ -4864,6 +4866,7 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                 })
             });
             if m == WM_CLOSE
+                && !antigravity::requested()
                 && remote::host_window()
                 && theme::client(|settings| settings.close_to_tray)
             {
