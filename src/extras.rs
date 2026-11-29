@@ -82,7 +82,7 @@ unsafe fn pick(app: &App, which: H, rows: &[(usize, String, bool)]) -> usize {
     } else {
         TPM_BOTTOMALIGN
     };
-    chatmenu::themed_popup(app.w, which, app.font, flags, |menu| {
+    chatmenu::themed_popup(app.w, which, flags, |menu| {
         for (id, name, checked) in rows {
             let glyph = if *checked { "✓" } else { "" };
             chatmenu::add_row(menu, *id, name, glyph, false, 0);
@@ -132,7 +132,7 @@ impl App {
             "Browser",
         ];
         let cmd =
-            chatmenu::themed_popup(self.w, self.btn(PLUS), self.font, TPM_BOTTOMALIGN, |menu| {
+            chatmenu::themed_popup(self.w, self.btn(PLUS), TPM_BOTTOMALIGN, |menu| {
                 let queued = self.queued_count();
                 if self.can_follow_up() {
                     let action = if theme::workflow(|settings| settings.steer_followups) {

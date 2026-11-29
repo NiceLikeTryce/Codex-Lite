@@ -110,6 +110,15 @@ fn fixed_palette(preset: usize) -> Option<[u32; 5]> {
 }
 pub const PLACEMENTS: [&str; 5] = ["Fit", "Fill", "Stretch", "Center", "Tile"];
 pub const DEFAULTS: [u32; 5] = [0x220f06, 0x2c1808, 0x37200e, 0xf8f2df, 0xf0d47c];
+
+fn deep_blue_palette(colors: [u32; 5]) -> [u32; 5] {
+    // Some older profiles saved Dark Mode's palette under the Deep Blue preset.
+    if colors == DARK_PLUS.map(bgr) {
+        DEFAULTS
+    } else {
+        colors
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompletionAlerts {
     Off,
@@ -460,7 +469,7 @@ impl Settings {
 
     pub fn apply_preset(&mut self, i: usize) {
         if self.preset == DEEP_BLUE_PRESET {
-            self.deep_colors = self.colors;
+            self.deep_colors = deep_blue_palette(self.colors);
             self.deep_wall = self.background;
         }
         if i == CUSTOM_PRESET || i >= PRESETS.len() {
@@ -472,7 +481,7 @@ impl Settings {
         } else {
             i
         })
-        .unwrap_or(self.deep_colors);
+        .unwrap_or_else(|| deep_blue_palette(self.deep_colors));
         self.background = i == DEEP_BLUE_PRESET && self.deep_wall;
         self.preset = i;
     }
@@ -526,13 +535,17 @@ impl Settings {
             }) {
                 s.colors = palette;
             }
-            s.deep_colors = serde_json::from_value(v["deepColors"].clone()).unwrap_or(
+            let saved_deep_colors = serde_json::from_value(v["deepColors"].clone()).unwrap_or(
                 if s.preset == DEEP_BLUE_PRESET {
                     s.colors
                 } else {
                     DEFAULTS
                 },
             );
+            s.deep_colors = deep_blue_palette(saved_deep_colors);
+            if s.preset == DEEP_BLUE_PRESET && s.colors == DARK_PLUS.map(bgr) {
+                s.colors = s.deep_colors;
+            }
             s.deep_wall = v["deepWallpaper"]
                 .as_bool()
                 .unwrap_or(s.preset == DEEP_BLUE_PRESET && s.background);
@@ -594,6 +607,9 @@ impl Settings {
             Some(number("scrollbarColor", 0, 0xffffff)?)
         };
         let preset = preset_index(strv(theme, "preset")).ok_or_else(invalid)?;
+        if preset == DEEP_BLUE_PRESET {
+            colors = deep_blue_palette(colors);
+        }
         if fixed_palette(preset).is_some_and(|palette| palette != colors) {
             return Err(invalid());
         }
@@ -834,6 +850,9 @@ pub fn scrollbar_color(hover: bool) -> u32 {
 pub fn is_light() -> bool {
     THEME.with(|theme| effective_preset(&theme.borrow().settings) == LIGHT_PRESET)
 }
+pub fn is_dark_mode() -> bool {
+    THEME.with(|theme| effective_preset(&theme.borrow().settings) == DARK_PLUS_PRESET)
+}
 pub fn dark_preset() -> bool {
     THEME.with(|theme| {
         matches!(
@@ -881,6 +900,9 @@ pub fn color(c: u32) -> u32 {
         let preset = effective_preset(&t.settings);
         if preset == LIGHT_PRESET {
             return light_color(c, colors);
+        }
+        if preset == DEEP_BLUE_PRESET && colors == DEFAULTS {
+            return c;
         }
         let blackout = preset == BLACKOUT_PRESET;
         let c = if c == appearance::COMPOSER {
@@ -1122,6 +1144,29 @@ mod tests {
             ClientSettings::read(&json!({"notificationSound":false})).notification_sound,
             NotificationSound::Silent
         );
+    }
+
+    #[test]
+    fn deep_blue_recovers_the_original_palette_from_legacy_dark_values() {
+        let path = config_path().unwrap();
+        let dark = DARK_PLUS.map(bgr);
+        for preset in [DARK_PLUS_PRESET, DEEP_BLUE_PRESET] {
+            fs::write(
+                &path,
+                json!({"preset": PRESETS[preset], "colors": dark, "deepColors": dark}).to_string(),
+            ).unwrap();
+            let mut settings = Settings::load();
+            if preset == DARK_PLUS_PRESET {
+                assert_eq!(settings.colors, dark);
+                settings.apply_preset(DEEP_BLUE_PRESET);
+            }
+            assert_eq!(settings.colors, DEFAULTS);
+            assert_eq!(settings.deep_colors, DEFAULTS);
+            test_palette(settings);
+            assert_eq!(color(appearance::COMPOSER), appearance::COMPOSER);
+            assert_eq!(color(appearance::CANVAS), DEFAULTS[0]);
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

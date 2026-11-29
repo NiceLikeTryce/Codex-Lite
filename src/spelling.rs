@@ -381,8 +381,7 @@ unsafe fn context_menu(edit: H, coords: isize) -> bool {
     if owner == 0 {
         return false;
     }
-    let font = SendMessageW(edit, WM_GETFONT, 0, 0);
-    let choice = chatmenu::popup_at(owner, screen, font, 0, 160, |menu| {
+    let choice = chatmenu::popup_at(owner, screen, 0, 160, |menu| {
         for (i, choice) in choices.iter().enumerate() {
             chatmenu::add_row(menu, i + 1, choice, "", false, 0);
         }

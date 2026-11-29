@@ -54,41 +54,24 @@ unsafe extern "system" fn dialog(window: H, message: u32, w: usize, l: isize) ->
     if message == WM_INITDIALOG {
         SetWindowLongPtrW(window, GWLP_USERDATA, l);
         let viewer = &mut *(l as *mut Viewer);
-        appearance::popup_chrome(window);
-        let mut monitor: MONITORINFO = zeroed();
-        monitor.cbSize = size_of::<MONITORINFO>() as u32;
-        let mut work: RECT = zeroed();
-        if GetMonitorInfoW(
-            MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
-            &mut monitor,
-        ) != 0
-        {
-            work = monitor.rcWork;
-        } else {
-            GetWindowRect(GetParent(window), &mut work);
-        }
+        let font = popup::install(window, "Generated image");
+        let px = |value| popup::px(window, value);
+        let work = popup::work_area(GetParent(window));
         let width = (work.right - work.left - 64).clamp(320, 1100);
         let height = (work.bottom - work.top - 64).clamp(260, 850);
-        SetWindowPos(
-            window,
-            0,
-            (work.left + work.right - width) / 2,
-            (work.top + work.bottom - height) / 2,
-            width,
-            height,
-            SWP_NOZORDER,
-        );
+        popup::place(window, work, work, width, height);
         let mut rect: RECT = zeroed();
         GetClientRect(window, &mut rect);
-        let font = GetStockObject(DEFAULT_GUI_FONT);
-        for (id, label, x) in [
-            (PREVIOUS, "Previous", 16),
-            (NEXT, "Next", 114),
-            (IDCANCEL, "Close", rect.right - 108),
-        ] {
-            if viewer.pictures.len() <= 1 && id != IDCANCEL {
-                continue;
-            }
+        let actions = [(PREVIOUS, "Previous"), (NEXT, "Next"), (IDCANCEL, "Close")];
+        let actions = if viewer.pictures.len() <= 1 {
+            &actions[2..]
+        } else {
+            &actions[..]
+        };
+        let gap = px(8);
+        let button_width = px(120).min((rect.right - px(24) - gap * 2) / 3);
+        let total = (button_width + gap) * actions.len() as i32 - gap;
+        for (index, &(id, label)) in actions.iter().enumerate() {
             let button = control(
                 window,
                 "BUTTON",
@@ -98,7 +81,8 @@ unsafe extern "system" fn dialog(window: H, message: u32, w: usize, l: isize) ->
                 font,
             );
             appearance::install_hover(button);
-            MoveWindow(button, x, rect.bottom - 42, 92, 28, 1);
+            let x = (rect.right - total) / 2 + index as i32 * (button_width + gap);
+            MoveWindow(button, x, rect.bottom - px(52), button_width, px(36), 1);
         }
         viewer.refresh(window);
         SetFocus(GetDlgItem(window, IDCANCEL));
@@ -110,25 +94,30 @@ unsafe extern "system" fn dialog(window: H, message: u32, w: usize, l: isize) ->
     }
     let viewer = &mut *(state as *mut Viewer);
     match message {
-        WM_ERASEBKGND => 1,
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            appearance::refresh_popup(window);
+            0
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC => appearance::options_color(w as HDC),
         WM_PAINT => {
             let mut paint: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(window, &mut paint);
             let mut client: RECT = zeroed();
             GetClientRect(window, &mut client);
-            SetDCBrushColor(dc, theme::color(appearance::COMPOSER));
-            FillRect(dc, &client, GetStockObject(DC_BRUSH));
             let mut image = RECT {
                 left: 16,
                 right: client.right - 16,
-                top: 12,
-                bottom: client.bottom - 55,
+                top: popup::header(window) + 6,
+                bottom: client.bottom - popup::px(window, 60),
             };
+            FillRect(dc, &image, appearance::options_color(dc));
             if let Some(preview) = &viewer.preview {
                 preview.draw(dc, image);
             } else {
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, theme::color(appearance::INK));
+                let font = SendDlgItemMessageW(window, IDCANCEL, WM_GETFONT, 0, 0);
+                let previous = SelectObject(dc, font);
                 DrawTextW(
                     dc,
                     wide("Image unavailable").as_ptr(),
@@ -136,6 +125,7 @@ unsafe extern "system" fn dialog(window: H, message: u32, w: usize, l: isize) ->
                     &mut image,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
+                SelectObject(dc, previous);
             }
             EndPaint(window, &paint);
             1

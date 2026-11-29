@@ -73,6 +73,10 @@ pub struct Tip {
     label: Vec<u16>,
 }
 impl Tip {
+    pub unsafe fn set_font(&self, font: HFONT) {
+        SendMessageW(self.window, WM_SETFONT, font as usize, 1);
+    }
+
     pub unsafe fn new(owner: H, target: H) -> Self {
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,

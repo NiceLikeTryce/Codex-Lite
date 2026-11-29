@@ -181,6 +181,22 @@ pub unsafe fn draw_prompt_copy(dc: HDC, rect: RECT, hovered: bool) {
     });
 }
 
+pub unsafe fn draw_reply_branch(dc: HDC, rect: RECT, hovered: bool) {
+    if hovered {
+        round_fill(dc, rect, highlight_color(COMPOSER, 13));
+    }
+    let (x, y) = icon_center(rect);
+    smooth(dc, |graphics| {
+        stroke(argb(if hovered { INK } else { MUTED }), 1.35, |pen| {
+            GdipDrawLine(graphics, pen, x - 4.0, y - 3.5, x - 4.0, y + 3.5);
+            GdipDrawLine(graphics, pen, x - 4.0, y + 1.0, x + 4.0, y - 3.5);
+            for (left, top) in [(x - 6.0, y - 7.5), (x - 6.0, y + 3.5), (x + 2.0, y - 7.5)] {
+                GdipDrawEllipse(graphics, pen, left, top, 4.0, 4.0);
+            }
+        });
+    });
+}
+
 const MODEL_LEFT_PADDING: i32 = 8;
 const MODEL_ARROW_LANE: i32 = 24;
 pub const MODEL_CHROME_WIDTH: i32 = MODEL_LEFT_PADDING + MODEL_ARROW_LANE + 2;
@@ -376,6 +392,7 @@ pub enum MenuIcon {
     Document,
     Download,
     Pin,
+    Reasoning,
 }
 
 unsafe fn draw_menu_icon(dc: HDC, mut rect: RECT, dpi: i32, icon: MenuIcon, flags: u32) {
@@ -474,6 +491,11 @@ unsafe fn draw_menu_icon(dc: HDC, mut rect: RECT, dpi: i32, icon: MenuIcon, flag
                     ]);
                     line(&[(6.85, 9.15), (2., 14.)]);
                 }
+                MenuIcon::Reasoning => {
+                    line(&[(3., 13.), (3., 10.)]);
+                    line(&[(8., 13.), (8., 7.)]);
+                    line(&[(13., 13.), (13., 3.)]);
+                }
                 MenuIcon::Glyph(_) => {}
             }
         });
@@ -484,7 +506,23 @@ pub unsafe fn draw_chat_menu(
     dc: HDC,
     rect: RECT,
     font: HFONT,
-    label_font: HFONT,
+    dpi: i32,
+    label: &str,
+    symbol: MenuIcon,
+    divider: bool,
+    disabled: bool,
+    submenu: bool,
+    selected: bool,
+) {
+    paint_buffered(dc, rect, |dc, rect| {
+        paint_menu_row(dc, rect, font, dpi, label, symbol, divider, disabled, submenu, selected);
+    });
+}
+
+unsafe fn paint_menu_row(
+    dc: HDC,
+    rect: RECT,
+    font: HFONT,
     dpi: i32,
     label: &str,
     symbol: MenuIcon,
@@ -537,26 +575,19 @@ pub unsafe fn draw_chat_menu(
         icon.right = rect.right - px(10);
     }
     draw_menu_icon(dc, icon, dpi, symbol, flags);
+    let inset = px(if submenu || !matches!(symbol, MenuIcon::Glyph("")) { 41 } else { 14 });
     let mut caption = RECT {
-        left: rect.left
-            + px(if matches!(symbol, MenuIcon::Glyph("")) || checked {
-                13
-            } else {
-                39
-            }),
-        right: rect.right - px(if submenu || checked { 31 } else { 13 }),
+        left: rect.left + inset,
+        right: rect.right - inset,
         ..rect
     };
     SetTextColor(dc, theme::color(if disabled { MUTED } else { INK }));
-    if label_font != 0 {
-        SelectObject(dc, label_font);
-    }
     DrawTextW(
         dc,
         wide(label).as_ptr(),
         -1,
         &mut caption,
-        DT_END_ELLIPSIS | flags,
+        DT_CENTER | DT_END_ELLIPSIS | flags,
     );
     SelectObject(dc, old_font);
 }
@@ -1798,7 +1829,7 @@ pub unsafe fn draw(b: isize) -> isize {
     }
     if matches!(
         id,
-        NAV_TITLE | HEADING | STATUS | STEER_STATUS | WORK_LABEL | USAGE
+        NAV_TITLE | HEADING | STATUS | WORK_LABEL | USAGE
     ) {
         let side = matches!(id, NAV_TITLE | WORK_LABEL | USAGE);
         backdrop(dc, rect, item.hwndItem, side);
@@ -1809,7 +1840,24 @@ pub unsafe fn draw(b: isize) -> isize {
                 highlight(dc, rect, NAV, if selected { 16 } else { 10 });
             }
         }
-        let value = text(item.hwndItem);
+        let mut value = text(item.hwndItem);
+        if id == STATUS {
+            if let Some((progress, feedback)) = value.split_once('\t') {
+                let old = SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0));
+                let sample = wide("Compacting...");
+                let mut progress_size: SIZE = zeroed();
+                GetTextExtentPoint32W(dc, sample.as_ptr(), sample.len() as i32 - 1, &mut progress_size);
+                let feedback_left = (bounds.left + progress_size.cx + popup::px(item.hwndItem, 17)).min(bounds.right);
+                let mut feedback_rect = RECT { left: feedback_left, ..bounds };
+                SetTextColor(dc, theme::color(MUTED));
+                SetBkMode(dc, TRANSPARENT as i32);
+                DrawTextW(dc, wide(feedback).as_ptr(), -1, &mut feedback_rect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(dc, old);
+                bounds.right = feedback_left - popup::px(item.hwndItem, 8);
+                value = progress.to_owned();
+            }
+        }
         if id == HEADING && (hovered || selected) {
             let caption = wide(&format!("{value}  ▾"));
             let old = SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0));
@@ -1871,8 +1919,7 @@ pub unsafe fn draw(b: isize) -> isize {
         SetTextColor(
             dc,
             theme::color(
-                if matches!(id, STATUS | STEER_STATUS)
-                    || (id == WORK_LABEL && !hovered && !selected)
+                if id == STATUS || (id == WORK_LABEL && !hovered && !selected)
                 {
                     MUTED
                 } else {
@@ -1880,7 +1927,7 @@ pub unsafe fn draw(b: isize) -> isize {
                 },
             ),
         );
-        flags = if matches!(id, USAGE | STEER_STATUS) {
+        flags = if id == USAGE {
             DT_RIGHT
         } else {
             DT_LEFT
@@ -1934,22 +1981,10 @@ pub unsafe fn draw(b: isize) -> isize {
             item.itemID as usize,
             buf.as_mut_ptr() as isize,
         );
-        let row = order::item(item.hwndItem, item.itemID as isize);
+        let (row, activity) = order::row_data(item.hwndItem, item.itemID as isize);
         let group = order::is_group(row);
-        let activity = if !group && buf.get(1) == Some(&(b' ' as u16)) {
-            match buf[0] {
-                0x25cf => Some(rgb(69, 179, 104)),
-                0x2022 => Some(rgb(79, 148, 242)),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        label = if activity.is_some() {
-            buf.split_off(2)
-        } else {
-            buf
-        };
+        let dark_mode = theme::is_dark_mode();
+        label = buf;
         if (selected && !group) || hovered {
             highlight(dc, rect, NAV, if selected && !group { 17 } else { 10 });
         }
@@ -1959,6 +1994,8 @@ pub unsafe fn draw(b: isize) -> isize {
             let group_ink = if matches!(row, order::PINNED | order::OTHER) {
                 if theme::is_light() {
                     rgb(82, 82, 82)
+                } else if dark_mode {
+                    rgb(133, 133, 133)
                 } else {
                     rgb(172, 172, 172)
                 }
@@ -1997,22 +2034,24 @@ pub unsafe fn draw(b: isize) -> isize {
                 glyph,
             );
             bounds.left += 33;
-            if let Some(color) = activity {
-                smooth(dc, |graphics| {
-                    let mut brush = std::ptr::null_mut();
-                    if GdipCreateSolidFill(opaque_argb(color), &mut brush) == 0 {
-                        GdipFillEllipse(
-                            graphics,
-                            brush,
-                            bounds.left as f32,
-                            mid as f32 - 3.5,
-                            7.0,
-                            7.0,
-                        );
-                        GdipDeleteBrush(brush);
-                    }
-                });
-                bounds.left += 13;
+            let color = match activity {
+                order::Activity::Idle => None,
+                order::Activity::Working => Some(rgb(69, 179, 104)),
+                order::Activity::Complete => Some(rgb(79, 148, 242)),
+            };
+            if let Some(color) = color {
+                let scale = |n| popup::px(item.hwndItem, n);
+                let size = scale(if dark_mode { 9 } else { 7 });
+                let x = bounds.left;
+                bounds.left += size + scale(6);
+                let top = mid - size / 2;
+                let old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+                let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+                let old_color = SetDCBrushColor(dc, color);
+                Ellipse(dc, x, top, x + size, top + size);
+                SetDCBrushColor(dc, old_color);
+                SelectObject(dc, old_pen);
+                SelectObject(dc, old_brush);
             }
         }
         bounds.right -= 7;
@@ -2079,6 +2118,34 @@ pub unsafe fn options_color(dc: HDC) -> isize {
     brush(dc, COMPOSER)
 }
 
+pub unsafe fn draw_popup_list_row(item: &DRAWITEMSTRUCT) {
+    let dc = item.hDC;
+    let mut bounds = item.rcItem;
+    fill(dc, bounds, COMPOSER);
+    if item.itemID == u32::MAX {
+        return;
+    }
+    if item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0 {
+        round_fill(dc, bounds, highlight_color(COMPOSER, 12));
+    }
+    let index = item.itemID as usize;
+    let length = SendMessageW(item.hwndItem, LB_GETTEXTLEN, index, 0);
+    if length <= 0 {
+        return;
+    }
+    let mut label = vec![0u16; length as usize + 1];
+    SendMessageW(item.hwndItem, LB_GETTEXT, index, label.as_mut_ptr() as isize);
+    let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
+    let previous = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, theme::color(INK));
+    bounds.left += 6;
+    bounds.right -= 6;
+    DrawTextW(dc, label.as_ptr(), -1, &mut bounds,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dc, previous);
+}
+
 pub unsafe fn settings_slider(window: H, dc: HDC) {
     let mut area: RECT = zeroed();
     GetClientRect(window, &mut area);
@@ -2103,6 +2170,7 @@ pub unsafe fn settings_slider(window: H, dc: HDC) {
 
 pub unsafe fn popup_chrome(window: H) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    crate::popup::round_window(window);
     let dark = (!theme::is_light()) as i32;
     if DwmSetWindowAttribute(window, 20, (&dark as *const i32).cast(), 4) < 0 {
         DwmSetWindowAttribute(window, 19, (&dark as *const i32).cast(), 4);
@@ -2181,12 +2249,12 @@ pub unsafe fn draw_question_option(
         wide(&number).as_ptr(),
         -1,
         &mut shortcut,
-        DT_SINGLELINE | DT_NOPREFIX,
+        DT_CENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
-    let flags = DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX;
+    let flags = DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX;
     let mut label = RECT {
         left: rect.left + 34,
-        right: rect.right - 13,
+        right: rect.right - 34,
         top: rect.top + question_panel::ROW_PAD,
         bottom: rect.bottom - 5,
     };
@@ -2211,6 +2279,7 @@ pub enum SettingsButton {
     Back,
     Action,
     Dropdown,
+    PopupDropdown,
     Folder,
     Primary,
     Apply { saved: bool },
@@ -2260,6 +2329,69 @@ pub unsafe fn settings_background(dc: HDC, rect: RECT, rail: i32, heading: i32, 
 }
 
 pub unsafe fn settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: SettingsButton) {
+    if matches!(
+        kind,
+        SettingsButton::Action | SettingsButton::Primary | SettingsButton::Dropdown
+            | SettingsButton::PopupDropdown
+    ) {
+        paint_buffered(item.hDC, item.rcItem, |dc, rect| {
+            paint_settings_button(&DRAWITEMSTRUCT { hDC: dc, rcItem: rect, ..*item }, chip, kind);
+        });
+    } else {
+        paint_settings_button(item, chip, kind);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sign_in_buttons_keep_rounded_theme_colors() {
+    unsafe {
+        let screen = GetDC(0);
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, 120, 36);
+        assert_ne!(bitmap, 0);
+        let old = SelectObject(dc, bitmap);
+        let button = CreateWindowExW(
+            0, wide("BUTTON").as_ptr(), wide("").as_ptr(), WS_POPUP,
+            0, 0, 120, 36, 0, 0, GetModuleHandleW(std::ptr::null()), std::ptr::null(),
+        );
+        assert_ne!(button, 0);
+
+        let previous = theme::current();
+        for preset in 0..3 {
+            let mut settings = previous.clone();
+            settings.apply_preset(preset);
+            theme::test_palette(settings);
+
+            for (kind, state, expected) in [
+                (SettingsButton::Primary, 0, theme::color(INK)),
+                (SettingsButton::Primary, ODS_DISABLED, highlight_color(COMPOSER, 4)),
+                (SettingsButton::Action, 0, highlight_color(COMPOSER, 7)),
+            ] {
+                let item = DRAWITEMSTRUCT {
+                    hDC: dc,
+                    hwndItem: button,
+                    itemState: state,
+                    rcItem: RECT { left: 0, top: 0, right: 120, bottom: 36 },
+                    ..zeroed()
+                };
+                settings_button(&item, None, kind);
+                assert_eq!(GetPixel(dc, 60, 18), expected);
+                for (x, y) in [(0, 0), (119, 0), (0, 35), (119, 35)] {
+                    assert_eq!(GetPixel(dc, x, y), theme::color(COMPOSER));
+                }
+            }
+        }
+        theme::test_palette(previous);
+        DestroyWindow(button);
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(0, screen);
+    }
+}
+
+unsafe fn paint_settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: SettingsButton) {
     let dc = item.hDC;
     let rect = item.rcItem;
     let pressed = item.itemState & ODS_SELECTED != 0;
@@ -2271,7 +2403,7 @@ pub unsafe fn settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: Se
         SettingsButton::Navigation { .. } | SettingsButton::Back
     );
     let active = matches!(kind, SettingsButton::Navigation { active: true });
-    let primary = matches!(kind, SettingsButton::Primary);
+    let primary = matches!(kind, SettingsButton::Primary) && !disabled;
     let background = if navigation { NAV } else { COMPOSER };
     fill(dc, rect, background);
     let strength = if disabled {
@@ -2295,10 +2427,10 @@ pub unsafe fn settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: Se
         } else if primary {
             if pressed || focused || hovered {
                 let ink = theme::color(INK);
-                let canvas = theme::color(CANVAS);
+                let surface = theme::color(background);
                 [0, 8, 16].into_iter().fold(0, |color, shift| {
                     let base = (ink >> shift) & 255;
-                    let target = (canvas >> shift) & 255;
+                    let target = (surface >> shift) & 255;
                     color | (((base * 89 + target * 11 + 50) / 100) << shift)
                 })
             } else {
@@ -2327,22 +2459,23 @@ pub unsafe fn settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: Se
             round_fill(dc, rail, theme::color(ACCENT));
         }
     }
-    if let Some(color) = chip {
+    let swatch_end = chip.map(|color| {
         let center = (rect.top + rect.bottom) / 2;
         let swatch = RECT {
-            left: rect.left + 12,
-            right: rect.left + 29,
+            left: rect.left + 10,
+            right: rect.left + 24,
             top: center - 6,
             bottom: center + 6,
         };
         round_fill(dc, swatch, color);
-    }
+        swatch.right
+    });
 
     let old_font = SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0));
     let foreground = if disabled {
         MUTED
     } else if primary {
-        CANVAS
+        background
     } else {
         INK
     };
@@ -2356,21 +2489,28 @@ pub unsafe fn settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: Se
     );
     SetBkMode(dc, TRANSPARENT as i32);
     let mut label = rect;
-    if matches!(kind, SettingsButton::Back) {
+    if matches!(kind, SettingsButton::PopupDropdown) {
+        label.left += 27;
+        label.right -= 27;
+    } else if matches!(kind, SettingsButton::Back | SettingsButton::Action | SettingsButton::Primary) {
         label.left += 8;
         label.right -= 8;
     } else {
-        label.left += if chip.is_some() { 37 } else { 12 };
+        label.left += 12;
         label.right -= if matches!(kind, SettingsButton::Dropdown | SettingsButton::Folder) {
             27
         } else {
             10
         };
     }
+    if let Some(end) = swatch_end {
+        label.left = end + 8;
+    }
     let alignment = match kind {
         SettingsButton::Navigation { .. } | SettingsButton::Dropdown | SettingsButton::Folder => {
             DT_LEFT
         }
+        _ if swatch_end.is_some() => DT_LEFT,
         _ => DT_CENTER,
     };
     let ellipsis = if matches!(kind, SettingsButton::Folder) {
@@ -2388,10 +2528,10 @@ pub unsafe fn settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: Se
     SelectObject(dc, old_font);
     let x = (rect.right - 14) as f32;
     let y = ((rect.top + rect.bottom) / 2) as f32;
-    if matches!(kind, SettingsButton::Dropdown | SettingsButton::Folder) {
+    if matches!(kind, SettingsButton::Dropdown | SettingsButton::PopupDropdown | SettingsButton::Folder) {
         smooth(dc, |graphics| {
             stroke(argb(MUTED), 1.45, |pen| {
-                if matches!(kind, SettingsButton::Dropdown) {
+                if matches!(kind, SettingsButton::Dropdown | SettingsButton::PopupDropdown) {
                     GdipDrawLine(graphics, pen, x - 3.0, y - 1.5, x, y + 1.5);
                     GdipDrawLine(graphics, pen, x, y + 1.5, x + 3.0, y - 1.5);
                 } else {

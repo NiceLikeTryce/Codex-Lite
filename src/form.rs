@@ -2,7 +2,7 @@ use super::*;
 
 const EDITOR_TEMPLATE: [u32; 6] = {
     let mut template = options::TEMPLATE;
-    template[0] = (template[0] & !(DS_MODALFRAME as u32)) | WS_THICKFRAME | WS_MAXIMIZEBOX;
+    template[0] |= WS_THICKFRAME | WS_MAXIMIZEBOX;
     template
 };
 const EDITOR_PATH: i32 = 2999;
@@ -33,15 +33,24 @@ struct Form<'a> {
 }
 
 unsafe fn layout_editor(window: H) {
+    let px = |value| popup::px(window, value);
     let mut client: RECT = zeroed();
     GetClientRect(window, &mut client);
-    let width = client.right - 34;
-    let buttons_top = client.bottom - 47;
+    let top = popup::header(window);
+    let width = client.right - px(34);
+    let buttons_top = client.bottom - px(51);
+    let middle = client.right / 2;
     for (id, x, y, width, height) in [
-        (EDITOR_PATH, 17, 15, width, 22),
-        (FIRST_INPUT, 17, 40, width, buttons_top - 50),
-        (IDOK, client.right - 113, buttons_top, 96, 31),
-        (IDCANCEL, client.right - 219, buttons_top, 96, 31),
+        (EDITOR_PATH, px(17), top + px(8), width, px(36)),
+        (
+            FIRST_INPUT,
+            px(17),
+            top + px(45),
+            width,
+            buttons_top - top - px(55),
+        ),
+        (IDOK, middle + px(6), buttons_top, px(104), px(36)),
+        (IDCANCEL, middle - px(110), buttons_top, px(104), px(36)),
     ] {
         MoveWindow(GetDlgItem(window, id), x, y, width, height, 1);
     }
@@ -55,7 +64,10 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
     if editor {
         if m == WM_GETMINMAXINFO {
             let limits = &mut *(l as *mut MINMAXINFO);
-            limits.ptMinTrackSize = POINT { x: 440, y: 275 };
+            limits.ptMinTrackSize = POINT {
+                x: popup::px(h, 440),
+                y: popup::px(h, 275),
+            };
             return 1;
         }
         if m == WM_SIZE && w != SIZE_MINIMIZED as usize && GetDlgItem(h, FIRST_INPUT) != 0 {
@@ -66,31 +78,49 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
     if m == WM_INITDIALOG {
         SetWindowLongPtrW(h, GWLP_USERDATA, l);
         let f = &*(l as *const Form);
-        set(h, f.title);
-        appearance::popup_chrome(h);
-        let owner = GetAncestor(h, GA_ROOTOWNER);
-        let font = SendMessageW(GetDlgItem(owner, STATUS as i32), WM_GETFONT, 0, 0);
-        let font = if font == 0 {
-            GetStockObject(DEFAULT_GUI_FONT)
-        } else {
-            font
-        };
-        let mut y = 15;
+        let font = popup::install(h, f.title);
+        let px = |value| popup::px(h, value);
+        let content_size = theme::font_sizes().0 as i32;
+        let label_height = px(content_size + 7);
+        let input_height = px(content_size + 11);
+        let owner = GetParent(h);
+        let area = popup::work_area(owner);
+        let mut anchor = area;
+        if owner != 0 {
+            GetWindowRect(owner, &mut anchor);
+        }
+        let width = px(510).min(area.right - area.left);
+        let field_width = width - px(34);
+        let mut y = popup::header(h) + px(7);
+        let extra_lines = f.fields.iter().filter(|field| field.multiline).count() as i32;
+        let single_lines = f.fields.len() as i32 - extra_lines;
+        let single_line_space = single_lines * input_height;
+        let field_padding = f.fields.len() as i32 * (label_height + px(11));
+        let remaining = area.bottom - area.top - y - px(55) - field_padding - single_line_space;
+        let multiline_height =
+            px(f.multiline_height).min((remaining / extra_lines.max(1)).max(input_height));
         for (i, field) in f.fields.iter().enumerate() {
             let label = if editor {
                 control(
                     h,
                     "STATIC",
                     field.label,
-                    options::SS_PATHELLIPSIS | options::SS_NOPREFIX,
+                    popup::CENTER | options::SS_NOPREFIX,
                     EDITOR_PATH as usize,
                     font,
                 )
             } else {
-                control(h, "STATIC", field.label, 0, 0, font)
+                control(
+                    h,
+                    "STATIC",
+                    field.label,
+                    popup::CENTER | options::SS_NOPREFIX,
+                    0,
+                    font,
+                )
             };
-            MoveWindow(label, 17, y, 465, 22, 1);
-            y += 25;
+            MoveWindow(label, px(17), y, field_width, label_height, 1);
+            y += label_height + px(1);
             let input = if field.choices.is_empty() {
                 control(
                     h,
@@ -98,6 +128,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
                     "",
                     WS_TABSTOP
                         | WS_BORDER
+                        | ES_CENTER as u32
                         | if field.multiline {
                             WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
                         } else {
@@ -134,14 +165,14 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
                 set(input, &field.value);
             }
             let size = if field.multiline {
-                f.multiline_height
+                multiline_height
             } else {
-                28
+                input_height
             };
-            MoveWindow(input, 17, y, 462, size, 1);
-            y += size + 10;
+            MoveWindow(input, px(17), y, field_width, size, 1);
+            y += size + px(10);
         }
-        for (id, label, x) in [(IDOK, "OK", 382), (IDCANCEL, "Cancel", 282)] {
+        for (id, label, x) in [(IDOK, "OK", 6), (IDCANCEL, "Cancel", -110)] {
             let b = control(
                 h,
                 "BUTTON",
@@ -151,11 +182,9 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
                 font,
             );
             appearance::install_hover(b);
-            MoveWindow(b, x, y, 96, 31, 1);
+            MoveWindow(b, width / 2 + px(x), y, px(104), px(36), 1);
         }
-        let mut r: RECT = zeroed();
-        GetWindowRect(GetParent(h), &mut r);
-        SetWindowPos(h, 0, r.left + 45, r.top + 50, 510, y + 83, SWP_NOZORDER);
+        popup::place(h, area, anchor, width, y + px(52));
         SendMessageW(h, DM_SETDEFID, IDOK as usize, 0);
         let input = GetDlgItem(h, FIRST_INPUT);
         SetFocus(input);
@@ -183,7 +212,7 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
             let kind = match item.CtlID as i32 {
                 IDOK => appearance::SettingsButton::Primary,
                 IDCANCEL => appearance::SettingsButton::Action,
-                _ => appearance::SettingsButton::Dropdown,
+                _ => appearance::SettingsButton::PopupDropdown,
             };
             appearance::settings_button(item, None, kind);
             return 1;
@@ -230,8 +259,7 @@ pub fn show_editor(w: H, title: &str, label: &str, value: &str) -> Option<String
 
 pub unsafe fn choose(owner: H, button: H, choices: &[&str]) -> Option<usize> {
     let current = text(button);
-    let font = SendMessageW(button, WM_GETFONT, 0, 0);
-    let choice = chatmenu::themed_popup(owner, button, font, 0, |menu| {
+    let choice = chatmenu::themed_popup(owner, button, 0, |menu| {
         for (index, label) in choices.iter().enumerate() {
             let check = if *label == current { "✓" } else { "" };
             chatmenu::add_row(menu, index + 1, label, check, false, 0);
@@ -321,11 +349,12 @@ unsafe fn confirmation_text(
         dialog,
         "EDIT",
         text,
-        WS_TABSTOP | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+        WS_TABSTOP | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_CENTER) as u32,
         FIRST_INPUT as usize,
         font,
     );
-    MoveWindow(field, left, top, width, 38, 0);
+    let minimum = popup::px(dialog, 38);
+    MoveWindow(field, left, top, width, minimum, 0);
     let dc = GetDC(field);
     let mut metrics: TEXTMETRICW = zeroed();
     let previous = SelectObject(dc, font);
@@ -333,8 +362,9 @@ unsafe fn confirmation_text(
     SelectObject(dc, previous);
     ReleaseDC(field, dc);
     let lines = SendMessageW(field, EM_GETLINECOUNT, 0, 0).max(1) as i32;
-    let line_height = metrics.tmHeight.max(16) + metrics.tmExternalLeading;
-    let height = (lines.saturating_mul(line_height) + 8).clamp(38, max_height.max(38));
+    let line_height = metrics.tmHeight.max(1) + metrics.tmExternalLeading;
+    let height = (lines.saturating_mul(line_height) + popup::px(dialog, 8))
+        .clamp(minimum, max_height.max(minimum));
     MoveWindow(field, left, top, width, height, 1);
     windows_sys::Win32::UI::Shell::SetWindowSubclass(field, Some(confirmation_wheel), 146, 0);
     height
@@ -368,109 +398,66 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
     match message {
         WM_INITDIALOG => {
             let content = &*(l as *const Confirmation<'_>);
-            set(h, content.title);
-            appearance::popup_chrome(h);
-            let root = GetAncestor(h, GA_ROOTOWNER);
-            let font = SendMessageW(GetDlgItem(root, STATUS as i32), WM_GETFONT, 0, 0);
-            let font = if font == 0 {
-                GetStockObject(DEFAULT_GUI_FONT)
-            } else {
-                font
-            };
-            let width = if content.url.is_some() { 510 } else { 480 };
+            let font = popup::install(h, content.title);
+            let px = |value| popup::px(h, value);
             let owner = GetParent(h);
-            let mut monitor: MONITORINFO = zeroed();
-            monitor.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            let display = MonitorFromWindow(owner, MONITOR_DEFAULTTOPRIMARY);
-            let area = if GetMonitorInfoW(display, &mut monitor) != 0 {
-                monitor.rcWork
-            } else {
-                RECT {
-                    right: GetSystemMetrics(SM_CXSCREEN),
-                    bottom: GetSystemMetrics(SM_CYSCREEN),
-                    ..zeroed()
-                }
-            };
+            let area = popup::work_area(owner);
             let mut parent = area;
             if owner != 0 {
                 GetWindowRect(owner, &mut parent);
             }
-            let work_height = area.bottom - area.top;
-            let buttons_y = if let Some(url) = content.url {
+            let width =
+                px(if content.url.is_some() { 540 } else { 500 }).min(area.right - area.left);
+            let mut y = popup::header(h) + px(8);
+            let icon = match content.icon {
+                MB_ICONERROR => IDI_ERROR,
+                MB_ICONWARNING => IDI_WARNING,
+                MB_ICONINFORMATION => IDI_INFORMATION,
+                MB_ICONQUESTION => IDI_QUESTION,
+                _ => std::ptr::null(),
+            };
+            if !icon.is_null() {
+                let picture = control(h, "STATIC", "", SS_ICON, 0, font);
+                SendMessageW(picture, STM_SETICON, LoadIconW(0, icon) as usize, 0);
+                MoveWindow(picture, width / 2 - 16, y, 32, 32, 1);
+                y += 32 + px(8);
+            }
+            let description = if let Some(url) = content.url {
                 let label = control(
                     h,
                     "STATIC",
                     content.description,
-                    options::SS_NOPREFIX,
+                    popup::CENTER | options::SS_NOPREFIX,
                     0,
                     font,
                 );
-                MoveWindow(label, 22, 17, 466, 32, 1);
-                67 + confirmation_text(h, url, font, 22, 54, 458, work_height - 149)
+                MoveWindow(label, px(24), y, width - px(48), px(42), 1);
+                y += px(43);
+                url.to_owned()
             } else {
-                let icon = match content.icon {
-                    MB_ICONERROR => IDI_ERROR,
-                    MB_ICONWARNING => IDI_WARNING,
-                    MB_ICONINFORMATION => IDI_INFORMATION,
-                    MB_ICONQUESTION => IDI_QUESTION,
-                    _ => std::ptr::null(),
-                };
-                let left = if icon.is_null() {
-                    22
-                } else {
-                    let picture = control(h, "STATIC", "", SS_ICON, 0, font);
-                    SendMessageW(picture, STM_SETICON, LoadIconW(0, icon) as usize, 0);
-                    MoveWindow(picture, 22, 20, 32, 32, 1);
-                    67
-                };
-                let width = width - left - 29;
-                let mut bounds = RECT {
-                    right: width,
-                    ..zeroed()
-                };
-                let dc = GetDC(h);
-                let previous = SelectObject(dc, font);
-                DrawTextW(
-                    dc,
-                    wide(content.description).as_ptr(),
-                    -1,
-                    &mut bounds,
-                    DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
-                );
-                SelectObject(dc, previous);
-                ReleaseDC(h, dc);
-                let max_height = (work_height - 113).max(38);
-                let height = if bounds.bottom + 8 > max_height || content.description.contains('\n')
-                {
-                    let text = content
-                        .description
-                        .replace("\r\n", "\n")
-                        .replace('\n', "\r\n");
-                    confirmation_text(h, &text, font, left, 19, width, max_height)
-                } else {
-                    let label = control(
-                        h,
-                        "STATIC",
-                        content.description,
-                        options::SS_NOPREFIX,
-                        0,
-                        font,
-                    );
-                    let height = (bounds.bottom + 8).clamp(38, max_height);
-                    MoveWindow(label, left, 19, width, height, 1);
-                    height
-                };
-                31 + height
+                content
+                    .description
+                    .replace("\r\n", "\n")
+                    .replace('\n', "\r\n")
             };
+            let buttons_y = y
+                + px(13)
+                + confirmation_text(
+                    h,
+                    &description,
+                    font,
+                    px(24),
+                    y,
+                    width - px(48),
+                    area.bottom - area.top - y - px(74),
+                );
             let accept = if content.dismiss.is_some() {
                 IDYES
             } else {
                 IDOK
             };
-            for (caption, id, x) in [
-                (content.dismiss, IDCANCEL, width - 230),
-                (Some(content.action), accept, width - 123),
-            ] {
+            let mut buttons = Vec::with_capacity(2);
+            for (caption, id) in [(content.dismiss, IDCANCEL), (Some(content.action), accept)] {
                 let Some(caption) = caption else { continue };
                 let button = control(
                     h,
@@ -480,15 +467,20 @@ unsafe extern "system" fn confirm_dialog(h: H, message: u32, w: usize, l: isize)
                     id as usize,
                     font,
                 );
-                MoveWindow(button, x, buttons_y, 94, 33, 1);
+                let button_width = (appearance::text_width(button) + px(30))
+                    .max(px(104))
+                    .min(((width - px(54)) / 2).max(1));
+                buttons.push((button, button_width));
                 appearance::install_hover(button);
             }
-            let height = buttons_y + 82;
-            let left = (parent.left + (parent.right - parent.left - width) / 2)
-                .clamp(area.left, (area.right - width).max(area.left));
-            let top = (parent.top + (parent.bottom - parent.top - height) / 2)
-                .clamp(area.top, (area.bottom - height).max(area.top));
-            SetWindowPos(h, 0, left, top, width, height, SWP_NOZORDER);
+            let total_width = buttons.iter().map(|&(_, width)| width).sum::<i32>()
+                + px(12) * (buttons.len() as i32 - 1);
+            let mut x = (width - total_width) / 2;
+            for (button, button_width) in buttons {
+                MoveWindow(button, x, buttons_y, button_width, px(37), 1);
+                x += button_width + px(12);
+            }
+            popup::place(h, area, parent, width, buttons_y + px(55));
             let default = if accept == IDYES { IDCANCEL } else { IDOK };
             SendMessageW(h, DM_SETDEFID, default as usize, 0);
             SetFocus(GetDlgItem(h, default));
@@ -645,9 +637,12 @@ fn link_confirmation_preserves_the_destination_and_requires_yes() {
         let field = GetDlgItem(window, FIRST_INPUT);
         let no = GetDlgItem(window, IDCANCEL);
         let yes = GetDlgItem(window, IDYES);
+        let region = CreateRectRgn(0, 0, 0, 0);
+        let rounded = GetWindowRgn(window, region) != 0 && PtInRegion(region, 0, 0) == 0;
+        DeleteObject(region);
         let btn = PROBE.with(|probe| {
             let mut probe = probe.borrow_mut();
-            probe.2 = text(window) == "Open link"
+            probe.2 = rounded && text(window) == "Open link"
                 && text(field) == probe.1
                 && text(no) == "No"
                 && text(yes) == "Yes"
@@ -689,11 +684,24 @@ fn long_confirmation_scrolls_without_a_frame_or_scrollbars() {
         KillTimer(0, timer);
         let window = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow();
         let field = GetDlgItem(window, FIRST_INPUT);
+        let font = SendMessageW(field, WM_GETFONT, 0, 0);
+        let mut logical: LOGFONTW = zeroed();
+        GetObjectW(
+            font,
+            size_of::<LOGFONTW>() as i32,
+            (&mut logical as *mut LOGFONTW).cast(),
+        );
+        let end = logical.lfFaceName.iter().position(|&ch| ch == 0).unwrap();
         let before = SendMessageW(field, EM_GETFIRSTVISIBLELINE, 0, 0);
         SendMessageW(field, WM_MOUSEWHEEL, usize::from((-120i16) as u16) << 16, 0);
         let after = SendMessageW(field, EM_GETFIRSTVISIBLELINE, 0, 0);
         PROBE.set(
             field != 0
+                && String::from_utf16_lossy(&logical.lfFaceName[..end]) == "Consolas"
+                && logical.lfHeight == -popup::px(window, 26)
+                && SendDlgItemMessageW(window, IDCANCEL, WM_GETFONT, 0, 0) == font
+                && GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION as isize == 0
+                && GetWindowLongPtrW(field, GWL_STYLE) & ES_CENTER as isize != 0
                 && GetWindowLongPtrW(field, GWL_STYLE)
                     & (WS_BORDER | WS_VSCROLL | WS_HSCROLL) as isize
                     == 0
@@ -706,6 +714,10 @@ fn long_confirmation_scrolls_without_a_frame_or_scrollbars() {
         );
         SendMessageW(window, WM_CLOSE, 0, 0);
     }
+    let mut settings = theme::current();
+    settings.general.content_face = theme::FontFamily::from_index(3);
+    settings.general.content_font = 26;
+    theme::test_palette(settings);
     assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect)) }, 0);
     assert!(!confirm(
         0,
@@ -791,7 +803,7 @@ fn editor_resize_expands_text_and_keeps_buttons_visible() {
         let ok = bounds(IDOK);
         let cancel = bounds(IDCANCEL);
         assert!(ok.top > expanded.bottom && cancel.right < ok.left);
-        assert_eq!(ok.right, expanded.right);
+        assert!((cancel.left + ok.right - expanded.left - expanded.right).abs() <= 1);
         let edit = GetDlgItem(editor, FIRST_INPUT);
         assert_eq!(text(edit), "a draft to keep");
         let mut key = MSG {

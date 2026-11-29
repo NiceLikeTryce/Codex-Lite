@@ -12,15 +12,35 @@ use std::{
 };
 
 pub struct Server {
-    child: Child,
+    child: Option<Child>,
     input: Option<Sender<Value>>,
     pub events: Receiver<Result<Value, String>>,
 }
 impl Server {
+    pub fn offline(_antigravity: bool) -> Self {
+        Self { child: None, input: None, events: mpsc::channel().1, }
+    }
+
     pub fn launch(window: isize) -> io::Result<Self> {
+        let exe = Self::codex_executable()?;
+        Self::spawn(window, exe)
+    }
+
+    pub fn codex_executable() -> io::Result<PathBuf> {
+        if let Ok(dir) = crate::paths::data_dir() {
+            let exe = dir.join("runtime/codex/bin/codex.exe");
+            if exe.is_file() {
+                return Ok(exe);
+            }
+        }
         let mut paths: Vec<PathBuf> = vec![];
         if let Some(local) = env::var_os("LOCALAPPDATA") {
-            let bin = PathBuf::from(local).join("OpenAI/Codex/bin");
+            let local = PathBuf::from(local);
+            let standalone = local.join("Programs/OpenAI/Codex/bin/codex.exe");
+            if standalone.is_file() {
+                paths.push(standalone);
+            }
+            let bin = local.join("OpenAI/Codex/bin");
             if let Ok(entries) = bin.read_dir() {
                 let mut versions: Vec<_> = entries
                     .flatten()
@@ -40,12 +60,15 @@ impl Server {
                 .map(|p| p.join("codex.exe"))
                 .filter(|p| p.is_file()),
         );
-        let exe = paths.first().ok_or_else(|| {
+        paths.into_iter().next().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "Install the official Codex CLI first.",
             )
-        })?;
+        })
+    }
+
+    fn spawn(window: isize, exe: PathBuf) -> io::Result<Self> {
         let mut child = Command::new(exe)
             .arg("app-server")
             .current_dir(crate::paths::data_dir()?)
@@ -104,7 +127,7 @@ impl Server {
             wake();
         });
         Ok(Self {
-            child,
+                child: Some(child),
             input: Some(input),
             events,
         })
@@ -119,6 +142,9 @@ impl Server {
     }
 
     pub fn release_remote_for_exit(&self) {
+        if self.input.is_none() {
+            return;
+        }
         const ID: &str = "codex-lite-release-remote-before-exit";
         self.send(json!({
             "id": ID,
@@ -138,13 +164,16 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.input.take();
+        let Some(child) = &mut self.child else {
+            return;
+        };
         for _ in 0..20 {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
+            if matches!(child.try_wait(), Ok(Some(_))) {
                 return;
             }
             thread::sleep(std::time::Duration::from_millis(50));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

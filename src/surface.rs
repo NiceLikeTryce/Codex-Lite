@@ -317,7 +317,6 @@ pub unsafe fn set_prompt_images(
         without_copy,
     });
     PROMPT_IMAGES.with(|active| *active.borrow_mut() = next);
-    sync(edit);
 }
 
 fn has_transcript_images(edit: H) -> bool {
@@ -586,6 +585,15 @@ pub(super) unsafe fn copy_button(edit: H, point: POINT) -> Option<RECT> {
 enum MessageCopy {
     Prompt(usize),
     Reply(usize),
+    Branch(usize),
+}
+
+fn branch_bounds(copy: RECT) -> RECT {
+    RECT {
+        left: copy.right + 4,
+        right: copy.right + 4 + document::PROMPT_COPY_WIDTH,
+        ..copy
+    }
 }
 
 unsafe fn message_copy_target(edit: H, point: POINT) -> Option<(RECT, MessageCopy)> {
@@ -593,8 +601,14 @@ unsafe fn message_copy_target(edit: H, point: POINT) -> Option<(RECT, MessageCop
         return Some((bounds, MessageCopy::Prompt(prompt)));
     }
     if has_reply_buttons(edit) {
-        return document::reply_copy_target(edit, point)
-            .map(|(bounds, reply)| (bounds, MessageCopy::Reply(reply)));
+        return document::reply_footer(edit, point).map(|(bounds, reply, branch)| {
+            let branch_button = branch_bounds(bounds);
+            if branch && inside(branch_button, point) {
+                (branch_button, MessageCopy::Branch(reply + 1))
+            } else {
+                (bounds, MessageCopy::Reply(reply))
+            }
+        });
     }
     None
 }
@@ -1093,8 +1107,19 @@ unsafe fn paint_transcript_overlays(edit: H, dc: HDC, r: RECT) {
     draw_transcript_images(edit, dc, r);
     if let Some((_, x, y)) = PROMPT_HOVER.get().filter(|(window, ..)| *window == edit) {
         let point = POINT { x, y };
-        if let Some(button) = copy_button(edit, point) {
-            appearance::draw_prompt_copy(dc, button, inside(button, point));
+        if let Some((button, target)) = message_copy_target(edit, point) {
+            match target {
+                MessageCopy::Prompt(_) => appearance::draw_prompt_copy(dc, button, inside(button, point)),
+                _ => {
+                    if let Some((copy, _, branch)) = document::reply_footer(edit, point) {
+                        appearance::draw_prompt_copy(dc, copy, inside(copy, point));
+                        if branch {
+                            let button = branch_bounds(copy);
+                            appearance::draw_reply_branch(dc, button, inside(button, point));
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1271,6 +1296,7 @@ unsafe extern "system" fn edit_proc(
                     let (command, index) = match index {
                         MessageCopy::Prompt(index) => (COPY_PROMPT_AT, index),
                         MessageCopy::Reply(index) => (INLINE_ACTION_AT, index),
+                        MessageCopy::Branch(index) => (INLINE_ACTION_AT, index),
                     };
                     SendMessageW(GetParent(h), command, index, h);
                 }

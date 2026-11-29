@@ -35,7 +35,7 @@ impl App {
             .filter(|part| !part.as_os_str().is_empty())
             .map(|part| part.display().to_string());
         let selection = has_selection(self.output);
-        let choice = chatmenu::popup_at(self.w, at, self.font, 0, 0, |menu| {
+        let choice = chatmenu::popup_at(self.w, at, 0, 0, |menu| {
             add_icon_row(menu, OPEN, "Open", MenuIcon::Open, false, 0);
             if editable {
                 let apps = CreatePopupMenu();
@@ -120,7 +120,7 @@ impl App {
         }
         let selection = has_selection(self.output);
         let curl = curl_program();
-        let choice = chatmenu::popup_at(self.w, at, self.font, 0, 0, |menu| {
+        let choice = chatmenu::popup_at(self.w, at, 0, 0, |menu| {
             add_icon_row(menu, OPEN, "Open link", MenuIcon::Open, false, 0);
             chatmenu::add_row(menu, 110, "", "", true, 0);
             if selection {

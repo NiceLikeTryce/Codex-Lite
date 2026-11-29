@@ -112,12 +112,14 @@ const CODE_SAVE_MARKER: u16 = 0xe017;
 const REPLY_START: u16 = 0xe018;
 const REPLY_COPY: u16 = 0xe019;
 const REPLY_END: u16 = 0xe01a;
+const REPLY_COPY_AND_BRANCH: u16 = 0xe01d;
 const CODE_ACTION_SPACES: usize = 5;
 #[derive(Clone)]
 pub enum Action {
     ToggleWork(String),
     CopyCode(String),
     CopyReply(String),
+    BranchReply(String),
     SaveCode { code: String, language: String },
     OpenLink(String),
     OpenPath(std::path::PathBuf),
@@ -157,6 +159,7 @@ struct ReplyCopy {
     start: usize,
     footer: usize,
     action: usize,
+    branch: bool,
 }
 
 thread_local! {
@@ -208,12 +211,15 @@ unsafe fn index_copy_markers(edit: H) {
                 }
             }
             REPLY_START => start = Some(at),
-            REPLY_COPY => {
+            REPLY_COPY | REPLY_COPY_AND_BRANCH => {
                 if let (Some(start), Some(action)) = (start.take(), read_index(at, REPLY_END)) {
                     markers.replies.push(ReplyCopy {
                         start,
-                        footer: at,
+                        // Rich Edit can position a hidden marker on the preceding
+                        // table row. The visible space anchors the footer's own line.
+                        footer: at.saturating_sub(1),
                         action,
+                        branch: unit == REPLY_COPY_AND_BRANCH,
                     });
                 }
             }
@@ -223,7 +229,12 @@ unsafe fn index_copy_markers(edit: H) {
     COPY_MARKERS.with(|cache| cache.borrow_mut().insert(edit, markers));
 }
 
+#[cfg(test)]
 pub(super) unsafe fn reply_copy_target(edit: H, point: POINT) -> Option<(RECT, usize)> {
+    reply_footer(edit, point).map(|(bounds, action, _)| (bounds, action))
+}
+
+pub(super) unsafe fn reply_footer(edit: H, point: POINT) -> Option<(RECT, usize, bool)> {
     let mut column: RECT = zeroed();
     SendMessageW(edit, EM_GETRECT, 0, &mut column as *mut _ as isize);
     if point.x < column.left || point.x >= column.right {
@@ -270,12 +281,13 @@ pub(super) unsafe fn reply_copy_target(edit: H, point: POINT) -> Option<(RECT, u
             if rect.top < client.top || rect.bottom > client.bottom {
                 continue;
             }
-            let over_button = point.x < rect.right
+            let right = rect.right + if reply.branch { PROMPT_COPY_WIDTH + 4 } else { 0 };
+            let over_button = point.x < right
                 && (rect.top - PROMPT_COPY_GAP..rect.bottom).contains(&point.y);
             let over_reply = (reply.start..=reply.footer).contains(&character)
                 && (position_y(reply.start)..rect.bottom).contains(&point.y);
             if over_button || over_reply {
-                return Some((rect, reply.action));
+                return Some((rect, reply.action, reply.branch));
             }
         }
         None
@@ -2033,9 +2045,15 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
             if copy_reply {
                 let action = actions.len();
                 actions.push(Action::CopyReply(reply.to_owned()));
+                let marker = if let Some(turn) = history.reply_turns.get(id) {
+                    actions.push(Action::BranchReply(turn.clone()));
+                    REPLY_COPY_AND_BRANCH
+                } else {
+                    REPLY_COPY
+                };
                 let _ = write!(
                     out,
-                    r"\pard\ql\sl-{copy_space}\slmult0\f0\fs2 {{\v\u{REPLY_COPY}?{action}\u{REPLY_END}?}}\~\par\pard "
+                    r"\pard\ql\sl-{copy_space}\slmult0\f0\fs2 \~{{\v\u{marker}?{action}\u{REPLY_END}?}}\par\pard "
                 );
                 previous_reply_copy = true;
             }

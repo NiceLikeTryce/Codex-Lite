@@ -299,18 +299,44 @@ impl App {
         let result = chatmenu::themed_popup(
             self.w,
             self.btn(MODEL),
-            self.font,
             TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
             |menu| {
-                let submenu = if efforts.is_empty() { 0 } else { CreatePopupMenu() };
+                let submenu = if efforts.is_empty() {
+                    0
+                } else {
+                    CreatePopupMenu()
+                };
                 if submenu == 0 {
-                    chatmenu::add_row(menu, 0, "No visible thinking strengths", "◷", true, 0);
+                    chatmenu::add_icon_row(
+                        menu,
+                        0,
+                        "No visible thinking strengths",
+                        appearance::MenuIcon::Reasoning,
+                        true,
+                        0,
+                    );
                 } else {
                     for (i, effort) in efforts.iter().enumerate() {
-                        let glyph = if self.effective_effort() == effort { "✓" } else { "" };
-                        chatmenu::add_row(submenu, first_effort + i, &effort_title(effort), glyph, false, 0);
+                        let glyph = if self.effective_effort() == effort {
+                            "✓"
+                        } else {
+                            ""
+                        };
+                        chatmenu::add_row(
+                            submenu,
+                            first_effort + i,
+                            &effort_title(effort),
+                            glyph,
+                            false,
+                            0,
+                        );
                     }
-                    chatmenu::add_upward_submenu(menu, "Reasoning effort", "◷", submenu);
+                    chatmenu::add_upward_submenu(
+                        menu,
+                        "Reasoning effort",
+                        appearance::MenuIcon::Reasoning,
+                        submenu,
+                    );
                 }
                 chatmenu::add_row(menu, 0, "", "", true, 0);
                 if available.is_empty() {
