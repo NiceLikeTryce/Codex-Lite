@@ -15,6 +15,12 @@ pub(super) fn requested() -> bool {
 }
 
 pub(super) fn executable() -> io::Result<PathBuf> {
+    if let Ok(data) = paths::data_dir() {
+        let exe = data.join("runtime/antigravity/agy.exe");
+        if exe.is_file() {
+            return Ok(exe);
+        }
+    }
     let private = std::env::current_exe()?
         .with_file_name("runtime")
         .join("antigravity")
@@ -44,7 +50,6 @@ pub(super) fn executable() -> io::Result<PathBuf> {
 enum Input {
     Client(Value),
     Agent(Value),
-    Limits(Value),
     Models(Value),
     Closed,
 }
@@ -87,36 +92,10 @@ pub(super) fn bridge(
             }
         };
         let mut adapter = Adapter::new(path);
-        let mut quota_cache: Option<(std::time::Instant, Value)> = None;
-        let mut quota_requests = Vec::new();
         let mut model_cache = None;
         let mut model_requests = Vec::new();
         for input in rx {
             match input {
-                Input::Client(value) if value["method"] == "account/rateLimits/read" => {
-                    let id = value["id"].clone();
-                    if let Some((_, cached)) = quota_cache
-                        .as_ref()
-                        .filter(|(time, _)| time.elapsed() < std::time::Duration::from_secs(20))
-                    {
-                        adapter.reply(id, cached.clone());
-                    } else {
-                        quota_requests.push(id);
-                        if quota_requests.len() == 1 {
-                            let work = from_work.clone();
-                            std::thread::spawn(move || {
-                                let result = antigravity_account::read_usage().rate_limits();
-                                let _ = work.send(Input::Limits(result));
-                            });
-                        }
-                    }
-                }
-                Input::Limits(result) => {
-                    for id in quota_requests.drain(..) {
-                        adapter.reply(id, result.clone());
-                    }
-                    quota_cache = Some((std::time::Instant::now(), result));
-                }
                 Input::Client(value)
                     if value["method"] == "model/list"
                         && strv(&value["params"], "threadId").is_empty() =>

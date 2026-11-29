@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod account_setup;
 mod appearance;
 mod antigravity;
 mod antigravity_account;
@@ -73,6 +74,7 @@ const UI_FONT: &str = "Segoe UI";
 const OUTPUT_ID: usize = 133;
 const INPUT_ID: usize = 134;
 const SERVER_READY: u32 = WM_APP + 1;
+const SERVER_DRAIN_TIMER: usize = 1;
 const POPUP_PALETTE_CHANGED: u32 = WM_APP + 116;
 const WINDOW_REACTIVATED: u32 = WM_APP + 115;
 const USAGE: usize = 135;
@@ -795,6 +797,7 @@ struct App {
     schedule_id: Option<String>,
     resumed: bool,
     account: String,
+    account_setup_busy: bool,
     history: History,
     history_epoch: u64,
     history_parts: u8,
@@ -898,13 +901,16 @@ impl App {
         let usage = control(
             w,
             "STATIC",
-            "Weekly usage unavailable",
+            if server.antigravity { "Google usage links" } else { "Weekly usage unavailable" },
             OWNER_LABEL | 0x100,
             USAGE,
             font,
         );
-        let usage_tip = footer::Tip::new(w, usage);
+        let mut usage_tip = footer::Tip::new(w, usage);
         usage_tip.set_font(input_font);
+        if server.antigravity {
+            usage_tip.update("Open Google's usage links");
+        }
         let status = control(w, "STATIC", "Connecting…", OWNER_LABEL, STATUS, font);
         let search = control(
             w,
@@ -1110,6 +1116,7 @@ impl App {
             schedule_id: None,
             resumed: false,
             account: String::new(),
+            account_setup_busy: false,
             history: History {
                 shown: 24,
                 ..Default::default()
@@ -1137,12 +1144,81 @@ impl App {
         }
         app.rebuild_list();
         app.sync_pickers();
-        app.req(
+        if app.server.responder().is_some() {
+            app.initialize_server();
+        } else {
+            app.info("Set up your account in Settings → Account.");
+        }
+        app
+    }
+    fn initialize_server(&mut self) {
+        self.req(
             Pending::Init,
             "initialize",
             json!({"clientInfo":{"name":remote::client_name(),"title":"Codex Lite","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
         );
-        app
+    }
+    fn start_account_setup(&mut self) {
+        if self.account_setup_busy || self.online || self.server.antigravity {
+            return;
+        }
+        self.account_setup_busy = true;
+        let install = Server::codex_executable().is_err();
+        if let Some((pane, ..)) = self.settings {
+            unsafe { options::setup_status(pane, true, if install {
+                "Installing Codex CLI. Your browser will open for sign-in."
+            } else {
+                "Finish signing in with ChatGPT in your browser."
+            }); }
+        }
+        let window = self.w;
+        std::thread::spawn(move || {
+            let result = if install && account_setup::install(false).is_err() {
+                1
+            } else if account_setup::codex_sign_in().is_err() {
+                2
+            } else {
+                0
+            };
+            unsafe { PostMessageW(window, account_setup::FINISHED, result, 0); }
+        });
+    }
+    fn finish_account_setup(&mut self, result: usize) {
+        self.account_setup_busy = false;
+        let status = match result {
+            1 => "Codex CLI installation failed. Check your connection and try again.",
+            2 => "ChatGPT sign-in failed or expired. Try again.",
+            _ => "Connecting your account…",
+        };
+        if let Some((pane, ..)) = self.settings {
+            unsafe { options::setup_status(pane, result == 0, status); }
+        }
+        self.info(status);
+        if result == 0 {
+            self.reconnect_account();
+        }
+    }
+    fn reconnect_account(&mut self) {
+        if self.busy || !self.background.is_empty() {
+            return;
+        }
+        match Server::launch(self.w) {
+            Ok(server) => {
+                let old = std::mem::replace(&mut self.server, server);
+                std::thread::spawn(move || drop(old));
+                self.pending.clear();
+                self.online = false;
+                self.resumed = false;
+                self.initialize_server();
+            }
+            Err(_) => {
+                let status = "Could not connect to the CLI. Try signing in again.";
+                self.info(status);
+                if let Some((pane, ..)) = self.settings {
+                    unsafe { options::setup_status(pane, false, status); }
+                }
+            }
+        }
     }
     fn release_writers_when_idle(&mut self) {
         if self.server.antigravity || !self.online || self.remote.holds_connection() {
@@ -1194,39 +1270,21 @@ impl App {
             .send(json!({"id":self.seq,"method":method,"params":params}));
     }
     fn refresh_limits(&mut self) {
-        if self.online && !self.pending.values().any(|p| matches!(p, Pending::Limits)) {
+        if !self.server.antigravity && self.online && !self.pending.values().any(|p| matches!(p, Pending::Limits)) {
             self.req(Pending::Limits, "account/rateLimits/read", json!({}));
         }
     }
     fn show_limits(&mut self, v: &Value) {
-        let (remaining, reset, label) = if self.server.antigravity {
-            let model = self.effective_model().map(|model| model.key.as_str())
-                .or_else(|| [self.choice.model.as_str(), self.inherited.model.as_str()]
-                    .into_iter().find(|model| !model.is_empty())).unwrap_or("");
-            let group = antigravity_account::model_group(model).unwrap_or("gemini");
-            let bucket = &v["rateLimitsByLimitId"][group];
-            let window = weekly_bucket_window(bucket);
-            let remaining = window.and_then(|w| w["usedPercent"].as_i64())
-                .map(|used| 100 - used.clamp(0, 100));
-            let reset = window.and_then(|w| w["resetsAt"].as_i64());
-            let label = bucket["limitName"].as_str().map_or_else(
-                || "Antigravity weekly usage".to_owned(),
-                |name| format!("{name} weekly usage"));
-            (remaining, reset, label)
-        } else {
-            (weekly_remaining(v), weekly_window(v).and_then(|w| w["resetsAt"].as_i64()),
-                "Weekly usage".to_owned())
-        };
-        if !self.server.antigravity && remaining.is_none() && self.weekly_meter == (Some(100), None) {
+        if self.server.antigravity {
+            return;
+        }
+        let remaining = weekly_remaining(v);
+        let reset = weekly_window(v).and_then(|w| w["resetsAt"].as_i64());
+        if remaining.is_none() && self.weekly_meter == (Some(100), None) {
             return;
         }
         self.weekly_meter = (remaining, reset);
-        let detail = if self.server.antigravity && v["signInRequired"] == true {
-            "Sign in to Antigravity under Settings → Connections.".into()
-        } else {
-            footer::limit_reset_text(reset, &label)
-        };
-        self.usage_tip.update(&detail);
+        self.usage_tip.update(&footer::limit_reset_text(reset, "Weekly usage"));
         self.update_countdown();
     }
     fn reset_usage_meter(&mut self) {
@@ -1250,6 +1308,9 @@ impl App {
         unsafe { PostMessageW(self.w, USAGE_LIMIT_NOTICE, 0, 0); }
     }
     fn update_countdown(&self) {
+        if self.server.antigravity {
+            return;
+        }
         let (remaining, reset) = self.weekly_meter;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3327,7 +3388,10 @@ impl App {
                     if self.extra.scheduled_window {
                         self.finish_scheduled_run("Sign-in required");
                     } else {
-                        self.info("Sign in with ChatGPT using codex login, then reopen.");
+                        self.info("Sign in with ChatGPT in Settings → Account.");
+                        if let Some((pane, ..)) = self.settings {
+                            unsafe { options::setup_status(pane, false, "Sign in with ChatGPT to start chatting."); }
+                        }
                     }
                     return;
                 }
@@ -3740,9 +3804,6 @@ impl App {
             self.question_panel.clear_live(Some(thread));
         }
         let completed = method == "turn/completed" && strv(&p["turn"], "status") == "completed";
-        if completed && self.server.antigravity && theme::current().auto_usage {
-            self.refresh_limits();
-        }
         if completed
             && !thread.is_empty()
             && !strv(&p["turn"], "id").is_empty()
@@ -3754,6 +3815,9 @@ impl App {
             unsafe { notifications::completed(self.w) };
         }
         if method == "turn/started" && !thread.is_empty() {
+            if self.turn_already_finished(thread, strv(&p["turn"], "id")) {
+                return;
+            }
             self.completed_chats.remove(thread);
         }
         if method == "thread/tokenUsage/updated" && self.chat_running(thread) {
@@ -4053,18 +4117,6 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
         return result;
     }
     match m {
-        antigravity_account::DISCONNECT => APP.with(|slot| {
-            slot.try_borrow_mut()
-                .ok()
-                .and_then(|mut slot| slot.as_mut().map(|app| {
-                    if app.server.disconnect_antigravity().is_err() {
-                        return false;
-                    }
-                    app.show_limits(&json!({"signInRequired":true}));
-                    true
-                }))
-                .unwrap_or(false) as isize
-        }),
         instance::ACTIVATE => {
             notifications::restore(w);
             if a != 0 {
@@ -4415,8 +4467,6 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                     }
                 }
             });
-            // Antigravity refreshes on connect and after turns. Its CLI can
-            // allocate a console during quota checks, even with CREATE_NO_WINDOW.
             if !antigravity::requested() && theme::current().auto_usage {
                 PostMessageW(w, REFRESH_LIMITS, 0, 0);
             }
@@ -4521,6 +4571,21 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
             }
             0
         }
+        account_setup::ACTION | account_setup::FINISHED | account_setup::AGY_CONNECTED => {
+            APP.with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut() {
+                    if let Some(app) = slot.as_mut() {
+                        match m {
+                            account_setup::ACTION => app.start_account_setup(),
+                            account_setup::FINISHED => app.finish_account_setup(a),
+                            account_setup::AGY_CONNECTED if app.server.antigravity => app.reconnect_account(),
+                            _ => {}
+                        }
+                    }
+                }
+            });
+            0
+        }
         options::ACCOUNT_MANAGE => {
             APP.with(|slot| {
                 if let Ok(mut state) = slot.try_borrow_mut() {
@@ -4586,6 +4651,9 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                         let mut draft = Box::new(theme::current());
                         draft.startup = theme::launch_mode();
                         let pane = options::show(w, &app.account, &app.catalog, &mut draft);
+                        if app.account_setup_busy {
+                            options::setup_status(pane, true, "Account setup is in progress.");
+                        }
                         if pane != 0 {
                             browser::show(false);
                             let previous_workspace = draft.workflow.workspace.clone();
@@ -4818,12 +4886,14 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                 if let Ok(mut slot) = v.try_borrow_mut() {
                     if let Some(app) = slot.as_mut() {
                         if !app.wake_pending {
-                            SetTimer(w, 1, 30, None);
-                            app.wake_pending = true;
+                            app.wake_pending = SetTimer(w, SERVER_DRAIN_TIMER, 30, None) != 0;
+                            if !app.wake_pending {
+                                app.tick();
+                            }
                         }
                     }
                 } else {
-                    SetTimer(w, 1, 30, None);
+                    SetTimer(w, SERVER_DRAIN_TIMER, 30, None);
                 }
             });
             0
@@ -4844,8 +4914,8 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: isize) -> isize {
                     if let Some(app) = slot.as_mut() {
                         match m {
                             WM_SIZE if a != SIZE_MINIMIZED as usize => app.resize(),
-                            WM_TIMER => {
-                                KillTimer(w, 1);
+                            WM_TIMER if a == SERVER_DRAIN_TIMER => {
+                                KillTimer(w, SERVER_DRAIN_TIMER);
                                 app.wake_pending = false;
                                 app.tick();
                             }
@@ -5025,6 +5095,11 @@ fn main() {
         frame::refresh(w);
         let server = match Server::launch(w) {
             Ok(v) => v,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                && !std::env::args_os().any(|arg| arg == "--scheduled") =>
+            {
+                Server::offline(agy)
+            }
             Err(e) => {
                 form::message(
                     0,
@@ -5090,9 +5165,6 @@ fn main() {
         );
         let interactive = !app.extra.scheduled_window;
         APP.with(|a| *a.borrow_mut() = Some(app));
-        if agy {
-            antigravity_account::register_window(w);
-        }
         SetTimer(w, 67, 300000, None);
         let restart_placement = std::env::args()
             .skip_while(|arg| arg != "--restart-placement")
@@ -5328,6 +5400,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_cli_does_not_block_account_setup() {
+        unsafe {
+            let window = make_resume_test_window();
+            let app = App::new(window, Server::offline(false));
+            assert!(!app.online);
+            assert!(app.pending.is_empty());
+            assert!(text(app.status).contains("Account"));
+            drop(app);
+            DestroyWindow(window);
+        }
+    }
 
     unsafe fn make_resume_test_window() -> H {
         CreateWindowExW(
@@ -5655,28 +5740,15 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_footer_uses_the_selected_models_weekly_quota() {
+    fn antigravity_footer_links_out_without_requesting_limits() {
         unsafe {
             let window = make_resume_test_window();
-            let mut server = Server::launch(0).unwrap();
-            server.antigravity = true;
-            let mut app = App::new(window, server);
-            let quotas = json!({"rateLimitsByLimitId": {
-                "gemini":{"limitName":"Gemini Models","secondary":{"windowDurationMins":10080,"usedPercent":11,"resetsAt":1800000000}},
-                "claude-gpt":{"limitName":"Claude and GPT models",
-                    "primary":{"windowDurationMins":300,"usedPercent":8},
-                    "secondary":{"windowDurationMins":10080,"usedPercent":24}}
-            }});
-            app.choice.model = "gemini-4-hydrogen".into();
-            app.show_limits(&quotas);
-            assert!(text(app.usage).starts_with("89% weekly remaining"));
-            assert!(app.usage_tip.message().starts_with("Gemini Models weekly usage resets"));
-            app.choice.model = "claude-sonnet-4-6".into();
-            app.show_limits(&quotas);
-            assert_eq!(text(app.usage), "76% weekly remaining");
-            assert_eq!(app.usage_tip.message(), "Claude and GPT models weekly usage reset time unavailable");
-            app.show_limits(&Value::Null);
-            assert_eq!(text(app.usage), "Weekly usage unavailable");
+            let mut app = App::new(window, Server::offline(true));
+            app.online = true;
+            app.refresh_limits();
+            app.show_limits(&json!({"rateLimits":{"primary":{"windowDurationMins":10080,"usedPercent":3}}}));
+            assert_eq!(text(app.usage), "Google usage links");
+            assert!(!app.pending.values().any(|p| matches!(p, Pending::Limits)));
             DestroyWindow(window);
         }
     }
@@ -7213,7 +7285,12 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 window, Some(record_copy), 1, &mut requested as *mut _ as usize,
             );
             let edit = app.output;
-            let body = "**Reply heading**\n\n```text\nsample code\n```";
+            let body = concat!(
+                "**Reply heading**\n\n| Store | Notes |\n| --- | --- |\n",
+                "| CardTrader | Singles |\n| Cardmarket | Auctions |\n",
+                "| Whatnot | Live sales |\n| Mercari | Listings |\n",
+                "| [Fanatics Collect](https://example.org/) | Higher-end cards |"
+            );
             app.history.update("first", "Codex", body, false);
             app.history.reply_turns.insert("first".into(), "completed-first".into());
             app.history.update("prompt", "You", "Follow-up question.", false);
@@ -7226,8 +7303,9 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 let mut column: RECT = zeroed();
                 SendMessageW(edit, EM_GETRECT, 0, &mut column as *mut _ as isize);
                 assert_eq!(bounds.left, column.left);
-                let last = if expected == body { transcript_position(edit, "sample code") } else { start };
-                assert!(bounds.top > last.y);
+                let last = if expected == body { transcript_position(edit, "Fanatics Collect") } else { start };
+                assert!(bounds.top >= last.y + theme::font_sizes().0 as i32,
+                    "reply footer {:?} overlaps the last line at {}", bounds.top, last.y);
                 let click = POINT { x: bounds.left + 10, y: bounds.top + 10 };
                 assert_eq!(document::reply_copy_target(edit, click).map(|(_, index)| index), Some(action));
                 assert!(matches!(&app.transcript_actions[action], document::Action::CopyReply(copied) if copied == expected));

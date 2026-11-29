@@ -15,6 +15,51 @@ pub fn px(window: H, value: i32) -> i32 {
     value * dpi / 96
 }
 
+pub unsafe fn round_window(window: H) {
+    if SetWindowSubclass(window, Some(round_proc), 154, 0) != 0 {
+        apply_round_region(window);
+    }
+}
+
+unsafe fn apply_round_region(window: H) {
+    if IsZoomed(window) != 0 {
+        SetWindowRgn(window, 0, 0);
+        return;
+    }
+    let mut bounds: RECT = zeroed();
+    if GetWindowRect(window, &mut bounds) == 0 {
+        return;
+    }
+    let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let diameter = px(window, 24).min(width).min(height);
+    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+    if region != 0 && SetWindowRgn(window, region, 1) == 0 {
+        DeleteObject(region);
+    }
+}
+
+unsafe extern "system" fn round_proc(
+    window: H,
+    message: u32,
+    w: usize,
+    l: isize,
+    subclass: usize,
+    _: usize,
+) -> isize {
+    if message == WM_NCDESTROY {
+        RemoveWindowSubclass(window, Some(round_proc), subclass);
+    }
+    if message == WM_WINDOWPOSCHANGED && l != 0
+        && (*(l as *const WINDOWPOS)).flags & SWP_NOSIZE == 0
+    {
+        apply_round_region(window);
+    }
+    DefSubclassProc(window, message, w, l)
+}
+
 pub unsafe fn content_font(window: H) -> HFONT {
     theme::general(|settings| {
         app_font(

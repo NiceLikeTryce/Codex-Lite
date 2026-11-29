@@ -12,20 +12,39 @@ use std::{
 };
 
 pub struct Server {
-    child: Child,
+    child: Option<Child>,
     input: Option<Sender<Value>>,
     pub events: Receiver<Result<Value, String>>,
     pub antigravity: bool,
 }
 impl Server {
+    pub fn offline(antigravity: bool) -> Self {
+        Self { child: None, input: None, events: mpsc::channel().1, antigravity, }
+    }
+
     pub fn launch(window: isize) -> io::Result<Self> {
         if super::antigravity::requested() {
             let executable = super::antigravity::executable()?;
             return Self::spawn(window, executable, "acp", true);
         }
+        Self::spawn(window, Self::codex_executable()?, "app-server", false)
+    }
+
+    pub fn codex_executable() -> io::Result<PathBuf> {
+        if let Ok(dir) = crate::paths::data_dir() {
+            let exe = dir.join("runtime/codex/bin/codex.exe");
+            if exe.is_file() {
+                return Ok(exe);
+            }
+        }
         let mut paths: Vec<PathBuf> = vec![];
         if let Some(local) = env::var_os("LOCALAPPDATA") {
-            let bin = PathBuf::from(local).join("OpenAI/Codex/bin");
+            let local = PathBuf::from(local);
+            let standalone = local.join("Programs/OpenAI/Codex/bin/codex.exe");
+            if standalone.is_file() {
+                paths.push(standalone);
+            }
+            let bin = local.join("OpenAI/Codex/bin");
             if let Ok(entries) = bin.read_dir() {
                 let mut versions: Vec<_> = entries
                     .flatten()
@@ -45,13 +64,12 @@ impl Server {
                 .map(|p| p.join("codex.exe"))
                 .filter(|p| p.is_file()),
         );
-        let exe = paths.first().ok_or_else(|| {
+        paths.into_iter().next().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "Install the official Codex CLI first.",
             )
-        })?;
-        Self::spawn(window, exe.clone(), "app-server", false)
+        })
     }
 
     fn spawn(window: isize, exe: PathBuf, command: &str, antigravity: bool) -> io::Result<Self> {
@@ -83,7 +101,7 @@ impl Server {
         if antigravity {
             super::antigravity::bridge(stdout, stdin, rx, tx, wake);
             return Ok(Self {
-                child,
+                child: Some(child),
                 input: Some(input),
                 events,
                 antigravity: true,
@@ -122,7 +140,7 @@ impl Server {
             wake();
         });
         Ok(Self {
-            child,
+            child: Some(child),
             input: Some(input),
             events,
             antigravity: false,
@@ -137,18 +155,10 @@ impl Server {
         self.input.clone()
     }
 
-    pub fn disconnect_antigravity(&mut self) -> io::Result<()> {
-        if !self.antigravity {
-            return Err(io::Error::other("This window is using Codex."));
-        }
-        if self.child.try_wait()?.is_none() {
-            self.child.kill()?;
-        }
-        self.input.take();
-        Ok(())
-    }
-
     pub fn release_remote_for_exit(&self) {
+        if self.input.is_none() {
+            return;
+        }
         if self.antigravity {
             return;
         }
@@ -171,13 +181,16 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.input.take();
+        let Some(child) = &mut self.child else {
+            return;
+        };
         for _ in 0..20 {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
+            if matches!(child.try_wait(), Ok(Some(_))) {
                 return;
             }
             thread::sleep(std::time::Duration::from_millis(50));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

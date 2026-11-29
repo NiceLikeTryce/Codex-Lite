@@ -2,6 +2,36 @@ use super::*;
 
 #[cfg(test)]
 #[test]
+fn a_replayed_start_cannot_leave_a_finished_chat_working() {
+    unsafe {
+        let w = CreateWindowExW(
+            0, wide("STATIC").as_ptr(), std::ptr::null(), WS_OVERLAPPED,
+            0, 0, 900, 700, 0, 0, GetModuleHandleW(std::ptr::null()), std::ptr::null(),
+        );
+        let mut app = App::new(w, Server::launch(0).unwrap());
+        app.selected = "visible-chat".into();
+        let started = |id| {
+            json!({"method":"turn/started","params":{"threadId":"visible-chat","turn":{"id":id}}})
+        };
+        app.event(started("first"));
+        assert!(app.busy);
+        app.event(json!({"method":"turn/completed","params":{
+            "threadId":"visible-chat","turn":{"id":"first","status":"completed","items":[]}
+        }}));
+        app.event(started("first"));
+        assert!(!app.busy);
+        assert!(app.progress.get().is_none());
+        assert!(app.completed_chats.contains("visible-chat"));
+        app.event(started("next"));
+        app.event(started("first"));
+        assert!(app.busy);
+        assert_eq!(app.live_turn, "next");
+        DestroyWindow(w);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn unfocused_completion_recovers_final_text_without_manual_refresh() {
     unsafe {
         let w = CreateWindowExW(
@@ -146,6 +176,10 @@ impl App {
         (!turn.is_empty()).then_some(turn.as_str())
     }
 
+    pub(super) fn turn_already_finished(&self, chat: &str, turn: &str) -> bool {
+        !turn.is_empty() && self.finished_turns.iter().any(|(c, t)| c == chat && t == turn)
+    }
+
     pub(super) fn accept_turn_completion(&mut self, chat: &str, turn: &str) -> bool {
         if turn.is_empty() {
             return true;
@@ -153,10 +187,7 @@ impl App {
         if self
             .running_turn(chat)
             .is_some_and(|running| running != turn)
-            || self
-                .finished_turns
-                .iter()
-                .any(|(c, t)| c == chat && t == turn)
+            || self.turn_already_finished(chat, turn)
         {
             return false;
         }

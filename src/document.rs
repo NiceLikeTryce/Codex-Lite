@@ -218,7 +218,9 @@ unsafe fn index_copy_markers(edit: H) {
                 if let (Some(start), Some(action)) = (start.take(), read_index(at, REPLY_END)) {
                     markers.replies.push(ReplyCopy {
                         start,
-                        footer: at,
+                        // Rich Edit can position a hidden marker on the preceding
+                        // table row. The visible space anchors the footer's own line.
+                        footer: at.saturating_sub(1),
                         action,
                         branch: unit == REPLY_COPY_AND_BRANCH,
                     });
@@ -2097,7 +2099,7 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path, search_
                 };
                 let _ = write!(
                     out,
-                    r"\pard\ql\sl-{copy_space}\slmult0\f0\fs2 {{\v\u{marker}?{action}\u{REPLY_END}?}}\~\par\pard "
+                    r"\pard\ql\sl-{copy_space}\slmult0\f0\fs2 \~{{\v\u{marker}?{action}\u{REPLY_END}?}}\par\pard "
                 );
                 previous_reply_copy = true;
             }

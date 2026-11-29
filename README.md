@@ -14,7 +14,7 @@ In chats created with this version, **Share tab** lets Codex inspect, screenshot
 
 ## Antigravity mode
 
-Enable Antigravity and sign in under **Settings → Connections**, then open an Antigravity chat. The footer shows the selected model group's weekly quota. **Settings → Usage** shows the weekly and five-hour quotas Google reports.
+Enable Antigravity under **Settings → Connections**, sign in under **Settings → Account**, then open an Antigravity chat. **Settings > Usage** links to Gemini usage limits and Google AI credits. For Antigravity model quotas, use **Settings > Models** in the official app or type `/usage` in the official interactive CLI. To sign out, type `/logout` in the official CLI.
 
 Antigravity chats support image attachments, context usage, file-change previews, and local renaming and archiving. Codex account services, project sharing, remote hosting, and scheduled tasks use the Codex window.
 

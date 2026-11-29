@@ -257,6 +257,38 @@ unsafe extern "system" fn dialog(h: H, m: u32, w: usize, l: isize) -> isize {
 pub fn show(w: H, title: &str, fields: Vec<Field>) -> Option<Vec<String>> {
     show_form(w, title, fields, 84, &options::TEMPLATE)
 }
+
+#[cfg(test)]
+#[test]
+fn sign_in_code_dialog_has_rounded_corners() {
+    use std::cell::Cell;
+    thread_local! {
+        static ROUNDED: Cell<bool> = const { Cell::new(false) };
+    }
+    unsafe extern "system" fn inspect(_: H, _: u32, timer: usize, _: u32) {
+        KillTimer(0, timer);
+        let window = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow();
+        let mut bounds: RECT = zeroed();
+        GetWindowRect(window, &mut bounds);
+        let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+        let region = CreateRectRgn(0, 0, 0, 0);
+        let corners = [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)];
+        ROUNDED.set(text(window) == "Enter Antigravity code"
+            && GetWindowRgn(window, region) > 1
+            && corners.into_iter().all(|(x, y)| PtInRegion(region, x, y) == 0)
+            && PtInRegion(region, width / 2, height / 2) != 0);
+        DeleteObject(region);
+        SendMessageW(window, WM_CLOSE, 0, 0);
+    }
+    assert_ne!(unsafe { SetTimer(0, 0, 80, Some(inspect)) }, 0);
+    let field = Field {
+        password: true,
+        ..Field::text("Google authorization code or callback URL", "")
+    };
+    assert!(show(0, "Enter Antigravity code", vec![field]).is_none());
+    assert!(ROUNDED.get());
+}
+
 pub fn show_editor(w: H, title: &str, label: &str, value: &str) -> Option<String> {
     let mut field = Field::text(label, value);
     field.multiline = true;

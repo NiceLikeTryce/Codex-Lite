@@ -2200,6 +2200,7 @@ pub unsafe fn settings_slider(window: H, dc: HDC) {
 
 pub unsafe fn popup_chrome(window: H) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    crate::popup::round_window(window);
     let dark = (!theme::is_light()) as i32;
     if DwmSetWindowAttribute(window, 20, (&dark as *const i32).cast(), 4) < 0 {
         DwmSetWindowAttribute(window, 19, (&dark as *const i32).cast(), 4);
@@ -2358,12 +2359,65 @@ pub unsafe fn settings_background(dc: HDC, rect: RECT, rail: i32, heading: i32, 
 }
 
 pub unsafe fn settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: SettingsButton) {
-    if matches!(kind, SettingsButton::Dropdown | SettingsButton::PopupDropdown) {
+    if matches!(
+        kind,
+        SettingsButton::Action | SettingsButton::Primary | SettingsButton::Dropdown
+            | SettingsButton::PopupDropdown
+    ) {
         paint_buffered(item.hDC, item.rcItem, |dc, rect| {
             paint_settings_button(&DRAWITEMSTRUCT { hDC: dc, rcItem: rect, ..*item }, chip, kind);
         });
     } else {
         paint_settings_button(item, chip, kind);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sign_in_buttons_keep_rounded_theme_colors() {
+    unsafe {
+        let screen = GetDC(0);
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, 120, 36);
+        assert_ne!(bitmap, 0);
+        let old = SelectObject(dc, bitmap);
+        let button = CreateWindowExW(
+            0, wide("BUTTON").as_ptr(), wide("").as_ptr(), WS_POPUP,
+            0, 0, 120, 36, 0, 0, GetModuleHandleW(std::ptr::null()), std::ptr::null(),
+        );
+        assert_ne!(button, 0);
+
+        let previous = theme::current();
+        for preset in 0..3 {
+            let mut settings = previous.clone();
+            settings.apply_preset(preset);
+            theme::test_palette(settings);
+
+            for (kind, state, expected) in [
+                (SettingsButton::Primary, 0, theme::color(INK)),
+                (SettingsButton::Primary, ODS_DISABLED, highlight_color(COMPOSER, 4)),
+                (SettingsButton::Action, 0, highlight_color(COMPOSER, 7)),
+            ] {
+                let item = DRAWITEMSTRUCT {
+                    hDC: dc,
+                    hwndItem: button,
+                    itemState: state,
+                    rcItem: RECT { left: 0, top: 0, right: 120, bottom: 36 },
+                    ..zeroed()
+                };
+                settings_button(&item, None, kind);
+                assert_eq!(GetPixel(dc, 60, 18), expected);
+                for (x, y) in [(0, 0), (119, 0), (0, 35), (119, 35)] {
+                    assert_eq!(GetPixel(dc, x, y), theme::color(COMPOSER));
+                }
+            }
+        }
+        theme::test_palette(previous);
+        DestroyWindow(button);
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(0, screen);
     }
 }
 
@@ -2379,7 +2433,7 @@ unsafe fn paint_settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: 
         SettingsButton::Navigation { .. } | SettingsButton::Back
     );
     let active = matches!(kind, SettingsButton::Navigation { active: true });
-    let primary = matches!(kind, SettingsButton::Primary);
+    let primary = matches!(kind, SettingsButton::Primary) && !disabled;
     let background = if navigation { NAV } else { COMPOSER };
     fill(dc, rect, background);
     let strength = if disabled {
@@ -2403,10 +2457,10 @@ unsafe fn paint_settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: 
         } else if primary {
             if pressed || focused || hovered {
                 let ink = theme::color(INK);
-                let canvas = theme::color(CANVAS);
+                let surface = theme::color(background);
                 [0, 8, 16].into_iter().fold(0, |color, shift| {
                     let base = (ink >> shift) & 255;
-                    let target = (canvas >> shift) & 255;
+                    let target = (surface >> shift) & 255;
                     color | (((base * 89 + target * 11 + 50) / 100) << shift)
                 })
             } else {
@@ -2435,22 +2489,23 @@ unsafe fn paint_settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: 
             round_fill(dc, rail, theme::color(ACCENT));
         }
     }
-    if let Some(color) = chip {
+    let swatch_end = chip.map(|color| {
         let center = (rect.top + rect.bottom) / 2;
         let swatch = RECT {
-            left: rect.left + 12,
-            right: rect.left + 29,
+            left: rect.left + 10,
+            right: rect.left + 24,
             top: center - 6,
             bottom: center + 6,
         };
         round_fill(dc, swatch, color);
-    }
+        swatch.right
+    });
 
     let old_font = SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0));
     let foreground = if disabled {
         MUTED
     } else if primary {
-        CANVAS
+        background
     } else {
         INK
     };
@@ -2471,17 +2526,21 @@ unsafe fn paint_settings_button(item: &DRAWITEMSTRUCT, chip: Option<u32>, kind: 
         label.left += 8;
         label.right -= 8;
     } else {
-        label.left += if chip.is_some() { 37 } else { 12 };
+        label.left += 12;
         label.right -= if matches!(kind, SettingsButton::Dropdown | SettingsButton::Folder) {
             27
         } else {
             10
         };
     }
+    if let Some(end) = swatch_end {
+        label.left = end + 8;
+    }
     let alignment = match kind {
         SettingsButton::Navigation { .. } | SettingsButton::Dropdown | SettingsButton::Folder => {
             DT_LEFT
         }
+        _ if swatch_end.is_some() => DT_LEFT,
         _ => DT_CENTER,
     };
     let ellipsis = if matches!(kind, SettingsButton::Folder) {
