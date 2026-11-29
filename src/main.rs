@@ -2894,9 +2894,9 @@ impl App {
                     .flatten();
                 scrollbar::begin_update(self.output, false);
                 SendMessageW(self.output, WM_SETREDRAW, 0, 0);
-                let (rtf, picture_rows, prompts_without_copy) = if self.diff_mode {
+                let (rtf, prompt_width, picture_rows, prompts_without_copy) = if self.diff_mode {
                     self.transcript_actions.clear();
-                    (document::diff(&s), Vec::new(), Vec::new())
+                    (document::diff(&s), None, Vec::new(), Vec::new())
                 } else {
                     let transcript = document::transcript(
                         self.output,
@@ -2906,14 +2906,12 @@ impl App {
                     self.transcript_actions = transcript.actions;
                     (
                         transcript.rtf,
+                        transcript.prompt_width,
                         transcript.picture_rows,
                         transcript.prompts_without_copy,
                     )
                 };
-                surface::prompt_rounding(
-                    self.output,
-                    !self.diff_mode && self.history.messages.iter().any(|(_, who, _)| who == "You"),
-                );
+                surface::set_prompt_width(self.output, prompt_width);
                 surface::transcript_buttons(
                     self.output,
                     self.transcript_actions
@@ -7288,7 +7286,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
             );
             let edit_style = SendMessageW(edit, WM_USER + 205, 0, 0);
             assert_ne!(edit_style as usize & document::SES_HIDEGRIDLINES, 0);
-            let check_bubble = || {
+            let check_bubble = |expected_right: Option<i32>| {
                 let mut client: RECT = zeroed();
                 let mut format: RECT = zeroed();
                 GetClientRect(edit, &mut client);
@@ -7330,7 +7328,7 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                     format.right
                 );
                 assert!(
-                    (max - format.right).abs() < 12,
+                    (max - expected_right.unwrap_or(format.right)).abs() < 12,
                     "Prompt ends at {max}, expected {}",
                     format.right
                 );
@@ -7350,7 +7348,15 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 DeleteDC(memory);
                 ReleaseDC(edit, dc);
             };
-            check_bubble();
+            check_bubble(None);
+            let mut format: RECT = zeroed();
+            SendMessageW(edit, EM_GETRECT, 0, (&mut format as *mut RECT) as isize);
+            let mut wider = format;
+            wider.right += 30;
+            // Window restoration can change the format rectangle before the RTF is rebuilt.
+            SendMessageW(edit, EM_SETRECT, 0, (&wider as *const RECT) as isize);
+            check_bubble(Some(format.right));
+            SendMessageW(edit, EM_SETRECT, 0, (&format as *const RECT) as isize);
             let button = surface::copy_button(
                 edit,
                 POINT {
@@ -7374,12 +7380,12 @@ See **[the guide](https://example.com/guide_(windows))**. Open [the manifest](./
                 SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE,
             );
             app.resize();
-            check_bubble();
+            check_bubble(None);
             ShowWindow(edit, SW_HIDE);
             app.layout();
             app.dirty = true;
             app.render();
-            check_bubble();
+            check_bubble(None);
             ShowWindow(edit, SW_SHOWNOACTIVATE);
             let long_prompt = format!("Wrapped prompt with {}", "extra words ".repeat(12));
             app.history.update("prompt", "You", &long_prompt, false);

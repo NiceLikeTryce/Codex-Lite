@@ -130,6 +130,7 @@ pub enum Action {
 pub struct Rendered {
     pub rtf: String,
     pub actions: Vec<Action>,
+    pub prompt_width: Option<i32>,
     pub picture_rows: Vec<Vec<images::Picture>>,
     pub prompts_without_copy: Vec<usize>,
 }
@@ -2075,6 +2076,7 @@ pub unsafe fn transcript(window: H, history: &History, workspace: &Path) -> Rend
     Rendered {
         rtf: out,
         actions,
+        prompt_width: (prompt_index > 0).then_some(width),
         picture_rows: rendered_picture_rows,
         prompts_without_copy,
     }
