@@ -36,6 +36,7 @@ struct MenuDrawing {
     min_width: u32,
     upward_submenu: Option<(HMENU, u32, HMENU)>,
     anchor: H,
+    selection: usize,
 }
 thread_local! {
     static DRAWING: RefCell<Option<MenuDrawing>> = const { RefCell::new(None) };
@@ -706,7 +707,41 @@ pub unsafe fn popup_at(
     track_popup(owner, 0, point, flags, min_width, populate)
 }
 
-unsafe extern "system" fn close_on_anchor_click(code: i32, w: usize, l: isize) -> isize {
+unsafe fn selected_menu_command(drawing: &MenuDrawing, message: &MSG) -> Option<usize> {
+    let pointer = match message.message {
+        WM_LBUTTONUP | WM_RBUTTONUP => Some(message.pt),
+        WM_KEYDOWN if message.wParam == VK_RETURN as usize => None,
+        _ => return None,
+    };
+
+    // The latest visible cascade owns keyboard selection and is painted above its parent.
+    for &window in drawing.windows.iter().rev() {
+        if IsWindowVisible(window) == 0 {
+            continue;
+        }
+        let Some(menu) = window_menu(window) else {
+            continue;
+        };
+        let index = match pointer {
+            Some(point) => MenuItemFromPoint(window, menu, point),
+            None => (0..GetMenuItemCount(menu))
+                .find(|&index| GetMenuState(menu, index as u32, MF_BYPOSITION) & MF_HILITE != 0)
+                .unwrap_or(-1),
+        };
+        if index < 0 {
+            continue;
+        }
+        let state = GetMenuState(menu, index as u32, MF_BYPOSITION);
+        if state & (MF_HILITE | MF_DISABLED | MF_GRAYED | MF_POPUP | MF_SEPARATOR) != MF_HILITE {
+            return None;
+        }
+        let command = GetMenuItemID(menu, index);
+        return (command != 0 && command != u32::MAX).then_some(command as usize);
+    }
+    None
+}
+
+unsafe extern "system" fn filter_popup_input(code: i32, w: usize, l: isize) -> isize {
     if code == MSGF_MENU as i32 && l != 0 {
         let message = &*(l as *const MSG);
         if matches!(message.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
@@ -718,6 +753,22 @@ unsafe extern "system" fn close_on_anchor_click(code: i32, w: usize, l: isize) -
                 && PtInRect(&bounds, message.pt) != 0
                 && EndMenu() != 0
             {
+                return 1;
+            }
+        }
+        let selection = DRAWING.with(|slot| {
+            let slot = slot.borrow();
+            selected_menu_command(slot.as_ref()?, message)
+        });
+        if let Some(command) = selection {
+            // Accept the command as the menu closes. Native selection fades can
+            // flash Windows' highlight over our owner-drawn menu colors.
+            if EndMenu() != 0 {
+                DRAWING.with(|slot| {
+                    if let Some(drawing) = slot.borrow_mut().as_mut() {
+                        drawing.selection = command;
+                    }
+                });
                 return 1;
             }
         }
@@ -748,22 +799,19 @@ unsafe fn track_popup(
         min_width,
         upward_submenu: None,
         anchor,
+        selection: 0,
     }));
     populate(menu);
     let thread = GetWindowThreadProcessId(owner, std::ptr::null_mut());
     let hook = SetWindowsHookExW(WH_CALLWNDPROC, Some(find_menu_window), 0, thread);
-    let click_hook = if anchor != 0 {
-        SetWindowsHookExW(WH_MSGFILTER, Some(close_on_anchor_click), 0, thread)
-    } else {
-        0
-    };
+    let input_hook = SetWindowsHookExW(WH_MSGFILTER, Some(filter_popup_input), 0, thread);
     let background = CreateSolidBrush(theme::color(appearance::SURFACE));
     let mut style: MENUINFO = zeroed();
     style.cbSize = std::mem::size_of::<MENUINFO>() as u32;
     style.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS;
     style.hbrBack = background;
     SetMenuInfo(menu, &style);
-    let result = TrackPopupMenu(
+    let mut result = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION | flags,
         point.x,
@@ -775,10 +823,13 @@ unsafe fn track_popup(
     if hook != 0 {
         UnhookWindowsHookEx(hook);
     }
-    if click_hook != 0 {
-        UnhookWindowsHookEx(click_hook);
+    if input_hook != 0 {
+        UnhookWindowsHookEx(input_hook);
     }
     if let Some(drawing) = DRAWING.replace(previous) {
+        if drawing.selection != 0 {
+            result = drawing.selection as i32;
+        }
         for window in drawing.windows {
             if RemoveWindowSubclass(window, Some(menu_window_proc), MENU_SUBCLASS) != 0 {
                 if IsWindowVisible(window) != 0 {
@@ -850,6 +901,88 @@ fn clicking_dropdown_anchor_dismisses_each_open_menu() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn themed_menus_accept_mouse_and_keyboard_selection_without_native_fade() {
+    use std::cell::Cell;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RIGHT};
+
+    thread_local! {
+        static CASE: Cell<(HMENU, u32, u32)> = const { Cell::new((0, 0, 0)) };
+    }
+
+    unsafe extern "system" fn poll(owner: H, _: u32, timer: usize, _: u32) {
+        let (menu, attempt, input) = CASE.get();
+        let thread = GetWindowThreadProcessId(owner, std::ptr::null_mut());
+        if attempt == 12 {
+            KillTimer(owner, timer);
+            EndMenu();
+            return;
+        }
+        CASE.set((menu, attempt + 1, input));
+        if attempt == 0 {
+            PostThreadMessageW(thread, WM_KEYDOWN, VK_DOWN as usize, 0);
+        } else if attempt == 1
+            && DRAWING.with(|slot| slot.borrow().as_ref().unwrap().menus.len() > 1)
+        {
+            PostThreadMessageW(thread, WM_KEYDOWN, VK_RIGHT as usize, 0);
+        } else {
+            let mut row: RECT = zeroed();
+            if GetMenuItemRect(0, menu, 0, &mut row) == 0
+                || GetMenuState(menu, 0, MF_BYPOSITION) & MF_HILITE == 0
+            {
+                return;
+            }
+            let mut message = MSG {
+                message: input,
+                wParam: if input == WM_KEYDOWN { VK_RETURN as usize } else { 0 },
+                pt: POINT { x: (row.left + row.right) / 2, y: (row.top + row.bottom) / 2 },
+                ..zeroed()
+            };
+            CallMsgFilterW(&mut message, MSGF_MENU as i32);
+        }
+    }
+
+    unsafe {
+        let owner = CreateWindowExW(
+            0, wide("STATIC").as_ptr(), std::ptr::null(), WS_POPUP,
+            0, 0, 32, 32, 0, 0, 0, std::ptr::null(),
+        );
+        assert_ne!(owner, 0);
+        let point = POINT {
+            x: GetSystemMetrics(SM_CXSCREEN) / 3,
+            y: GetSystemMetrics(SM_CYSCREEN) / 2,
+        };
+        for (preset, theme_name) in theme::PRESETS.iter().enumerate() {
+            let mut palette = theme::current();
+            palette.apply_preset(preset);
+            theme::test_palette(palette);
+            for (kind, input) in [
+                ("Reasoning effort", WM_KEYDOWN),
+                ("Copy", WM_LBUTTONUP),
+                ("More models", WM_RBUTTONUP),
+                ("Main menu", WM_LBUTTONUP),
+            ] {
+                let result = popup_at(owner, point, TPM_BOTTOMALIGN, 0, |menu| {
+                    let selection = if kind == "Main menu" { menu } else { CreatePopupMenu() };
+                    add_row(selection, 17, "First option", "", false, 0);
+                    add_row(selection, 18, "Second option", "", false, 0);
+                    if kind == "Reasoning effort" {
+                        add_upward_submenu(menu, kind, MenuIcon::Reasoning, selection);
+                    } else if selection != menu {
+                        add_row(menu, 0, kind, "", false, selection);
+                    }
+                    CASE.set((selection, 0, input));
+                    assert_ne!(SetTimer(owner, 1, 35, Some(poll)), 0);
+                });
+                KillTimer(owner, 1);
+                assert_eq!(result, 17, "{theme_name}, {kind}");
+            }
+        }
+        DestroyWindow(owner);
+    }
+}
+
 pub unsafe fn edit_popup(edit: H, coords: isize) {
     let mut point = POINT {
         x: coords as i16 as i32,
@@ -912,6 +1045,7 @@ fn menu_rows_are_measured_at_the_configured_content_size() {
                 min_width: 0,
                 upward_submenu: None,
                 anchor: 0,
+                selection: 0,
             }));
             add_row(menu, 1, "WWWWWWWWWWWWWWWWWWWW", "", false, 0);
             let mut measurement = MEASUREITEMSTRUCT {
